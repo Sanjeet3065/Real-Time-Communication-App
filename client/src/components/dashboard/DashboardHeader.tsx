@@ -605,11 +605,11 @@ export const DashboardHeader: React.FC<DashboardHeaderProps> = ({
           </button>
 
           <div className="flex flex-col justify-center min-w-0">
-            <h1 className="font-display text-sm sm:text-base lg:text-lg font-bold tracking-tight text-[#1F2428] dark:text-[#EAECEE] leading-none truncate">
+            <h1 className="font-display text-sm sm:text-base lg:text-lg font-bold tracking-tight text-[#1F2428] dark:text-[#EAECEE] leading-snug truncate">
               {title}
             </h1>
             {subtitle && (
-              <p className="hidden xl:block text-[11px] text-[#7C848D] dark:text-[#A3AAB2] leading-tight truncate mt-1">
+              <p className="hidden xl:block text-[11px] text-[#7C848D] dark:text-[#A3AAB2] leading-tight truncate mt-0.5">
                 {subtitle}
               </p>
             )}
