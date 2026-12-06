@@ -7,6 +7,7 @@ import {
   LiveKitRoomController,
   type LiveKitEventListener,
   type LiveKitRoomLike,
+  type LiveKitTrackPublicationLike,
 } from './livekitClient.ts';
 import { getAdaptiveMediaPublishProfile } from '../utils/mediaDevices.ts';
 import { ApiError } from './authApi.ts';
@@ -443,9 +444,12 @@ describe('Phase 09 Frontend LiveKitRoomController Lifecycle & Resilience Suite',
     await controller.dispose();
   });
 
-  it('10. Auto-adapts remote video quality on ConnectionQualityChanged(poor), surfaces TrackStreamStateChanged(paused), and honors manual Data Saver toggle', async () => {
+  it('10. Auto-adapts video resolution by live speed/loss with hysteresis, pauses video to save audio on severe congestion, and supports Auto/Saver/Audio-Only modes', async () => {
     const camQualities: VideoQuality[] = [];
     const screenQualities: VideoQuality[] = [];
+    const camEnabledStates: boolean[] = [];
+    const localPublishingQualities: VideoQuality[] = [];
+    const audioParamUpdates: Array<Record<string, unknown>> = [];
 
     const remoteCamPub = {
       trackSid: 'TR_CAM_1',
@@ -456,6 +460,7 @@ describe('Phase 09 Frontend LiveKitRoomController Lifecycle & Resilience Suite',
       streamState: Track.StreamState.Active,
       track: { sid: 'TR_CAM_1', kind: 'video', attach: () => ({} as HTMLMediaElement), detach: () => ({} as HTMLMediaElement) },
       setVideoQuality: (q: VideoQuality) => camQualities.push(q),
+      setEnabled: (enabled: boolean) => camEnabledStates.push(enabled),
     };
     const remoteScreenPub = {
       trackSid: 'TR_SCREEN_1',
@@ -463,17 +468,56 @@ describe('Phase 09 Frontend LiveKitRoomController Lifecycle & Resilience Suite',
       kind: 'video',
       isMuted: false,
       isSubscribed: true,
+      streamState: Track.StreamState.Active,
       track: { sid: 'TR_SCREEN_1', kind: 'video', attach: () => ({} as HTMLMediaElement), detach: () => ({} as HTMLMediaElement) },
       setVideoQuality: (q: VideoQuality) => screenQualities.push(q),
+      setEnabled: () => {},
     };
-    const remotePubs = new Map([
+    const remotePubs = new Map<string, LiveKitTrackPublicationLike>([
       ['cam', remoteCamPub],
       ['screen', remoteScreenPub],
     ]);
 
+    const localAudioParams = { encodings: [{ maxBitrate: 32_000, priority: 'low' as string }] };
+    const localCamPub = {
+      trackSid: 'TR_LOCAL_CAM',
+      source: Track.Source.Camera,
+      kind: 'video',
+      isMuted: false,
+      track: {
+        sid: 'TR_LOCAL_CAM',
+        kind: 'video',
+        attach: () => ({} as HTMLMediaElement),
+        detach: () => ({} as HTMLMediaElement),
+        setPublishingQuality: (q: VideoQuality) => localPublishingQualities.push(q),
+      },
+    };
+    const localMicPub = {
+      trackSid: 'TR_LOCAL_MIC',
+      source: Track.Source.Microphone,
+      kind: 'audio',
+      isMuted: false,
+      track: {
+        sid: 'TR_LOCAL_MIC',
+        kind: 'audio',
+        attach: () => ({} as HTMLMediaElement),
+        detach: () => ({} as HTMLMediaElement),
+        sender: {
+          getParameters: () => localAudioParams,
+          setParameters: async (p: { encodings: Array<Record<string, unknown>> }) => {
+            audioParamUpdates.push({ ...p.encodings[0] });
+          },
+        },
+      },
+    };
+
     const room = new ControllableRoom();
     (room as unknown as LiveKitRoomLike).localParticipant = {
       identity: VALID_BUNDLE.participantIdentity,
+      trackPublications: new Map<string, typeof localCamPub | typeof localMicPub>([
+        ['cam', localCamPub],
+        ['mic', localMicPub],
+      ]),
     };
     room.remoteParticipants.set('usr_remote_1', {
       identity: 'usr_remote_1',
@@ -486,41 +530,76 @@ describe('Phase 09 Frontend LiveKitRoomController Lifecycle & Resilience Suite',
       fetchToken: async () => VALID_BUNDLE,
       createRoom: () => room,
       speakerHoldMs: 0,
+      statsPollIntervalMs: 0,
     });
 
     await controller.connect();
     assert.strictEqual(controller.getSnapshot().lowBandwidthMode, false);
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'hd');
+    assert.strictEqual(audioParamUpdates[audioParamUpdates.length - 1]?.priority, 'high');
+    assert.strictEqual(audioParamUpdates[audioParamUpdates.length - 1]?.networkPriority, 'high');
 
-    // Local network degrades -> automatically steps subscribed camera down to LOW and screen share to MEDIUM
+    // Speed drops to ~700 kbps -> immediately steps down from hd (720p) to balanced (540p / MEDIUM)
+    controller.applyMeasuredNetworkSample({
+      availableBitrateKbps: 700,
+      packetLossRatio: 0.01,
+      rttMs: 120,
+    });
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'balanced');
+    assert.strictEqual(camQualities[camQualities.length - 1], VideoQuality.MEDIUM);
+    assert.strictEqual(localPublishingQualities[localPublishingQualities.length - 1], VideoQuality.MEDIUM);
+
+    // Local network degrades further -> steps down to low (LOW video, keep audio)
     room.emit(RoomEvent.ConnectionQualityChanged, ConnectionQuality.Poor, {
       identity: VALID_BUNDLE.participantIdentity,
     });
     assert.strictEqual(controller.getSnapshot().connectionQuality, 'poor');
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'low');
     assert.strictEqual(controller.getSnapshot().autoLowBandwidthActive, true);
     assert.strictEqual(controller.getSnapshot().lowBandwidthMode, true);
-    assert.deepStrictEqual(camQualities, [VideoQuality.LOW]);
-    assert.deepStrictEqual(screenQualities, [VideoQuality.MEDIUM]);
+    assert.strictEqual(camQualities[camQualities.length - 1], VideoQuality.LOW);
+    assert.strictEqual(screenQualities[screenQualities.length - 1], VideoQuality.MEDIUM);
 
-    // SFU temporarily pauses remote camera video to protect audio
-    remoteCamPub.streamState = Track.StreamState.Paused;
-    room.emit(RoomEvent.TrackStreamStateChanged, remoteCamPub, Track.StreamState.Paused, {
-      identity: 'usr_remote_1',
+    // Severe congestion (< 110 kbps / high loss) -> temporarily disables remote camera to save voice audio
+    controller.applyMeasuredNetworkSample({
+      availableBitrateKbps: 85,
+      packetLossRatio: 0.16,
+      rttMs: 380,
     });
-    let remoteMedia = controller.getMediaSnapshot().participants.find((p) => p.identity === 'usr_remote_1');
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'audio_only');
+    assert.strictEqual(camEnabledStates[camEnabledStates.length - 1], false);
+    const remoteMedia = controller.getMediaSnapshot().participants.find((p) => p.identity === 'usr_remote_1');
     assert.strictEqual(remoteMedia?.isVideoPausedByNetwork, true);
+    assert.strictEqual(remoteMedia?.videoTrack, null, 'Video track should yield to calm avatar fallback while voice stays clear');
 
-    remoteCamPub.streamState = Track.StreamState.Active;
-    room.emit(RoomEvent.TrackStreamStateChanged, remoteCamPub, Track.StreamState.Active, {
-      identity: 'usr_remote_1',
+    // Hysteresis: 1st healthy sample does NOT upgrade immediately (prevents flapping); 2nd healthy sample promotes cleanly
+    room.emit(RoomEvent.ConnectionQualityChanged, ConnectionQuality.Excellent, {
+      identity: VALID_BUNDLE.participantIdentity,
     });
-    remoteMedia = controller.getMediaSnapshot().participants.find((p) => p.identity === 'usr_remote_1');
-    assert.strictEqual(remoteMedia?.isVideoPausedByNetwork, undefined);
+    controller.applyMeasuredNetworkSample({
+      availableBitrateKbps: 1_800,
+      packetLossRatio: 0.002,
+      rttMs: 45,
+    });
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'audio_only');
 
-    // Manual override restores HIGH quality cleanly
-    controller.setLowBandwidthMode(false);
-    assert.strictEqual(controller.getSnapshot().lowBandwidthMode, false);
+    controller.applyMeasuredNetworkSample({
+      availableBitrateKbps: 1_900,
+      packetLossRatio: 0.001,
+      rttMs: 40,
+    });
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'hd');
+    assert.strictEqual(camEnabledStates[camEnabledStates.length - 1], true);
     assert.strictEqual(camQualities[camQualities.length - 1], VideoQuality.HIGH);
-    assert.strictEqual(screenQualities[screenQualities.length - 1], VideoQuality.HIGH);
+
+    // Explicit Audio-Only and Saver modes override cleanly
+    controller.setBandwidthMode('audio_only');
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'audio_only');
+    assert.strictEqual(camEnabledStates[camEnabledStates.length - 1], false);
+
+    controller.setBandwidthMode('auto');
+    assert.strictEqual(controller.getSnapshot().currentVideoTier, 'hd');
+    assert.strictEqual(camEnabledStates[camEnabledStates.length - 1], true);
 
     await controller.dispose();
   });

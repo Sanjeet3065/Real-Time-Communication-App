@@ -1,5 +1,4 @@
 import {
-  AudioPresets,
   ConnectionQuality,
   Room,
   RoomEvent,
@@ -13,22 +12,27 @@ import { ApiError } from './authApi.ts';
 import { getMeetingErrorMessage } from './meetingApi.ts';
 import {
   classifyMediaDeviceError,
+  computeAdaptiveQualityTier,
   detectConstrainedNetwork,
   getAdaptiveMediaPublishProfile,
+  getMediaQualityTierSpec,
   getPreferredCameraFrameRate,
   getPreferredCameraResolution,
   isAudioOutputSelectionSupported,
+  isMobileClient,
   isScreenShareSupported,
   parseLiveKitUserId,
   type AdaptiveMediaPublishProfile,
 } from '../utils/mediaDevices.ts';
 import type {
   AttachableMediaTrack,
+  BandwidthPreferenceMode,
   LiveKitConnectionSnapshot,
   LiveKitConnectionStatus,
   LiveKitMediaSnapshot,
   LiveKitNetworkQuality,
   LiveKitTokenResponse,
+  MediaQualityTier,
   ParticipantMediaState,
   PreJoinMediaChoice,
   ScreenShareStreamInfo,
@@ -44,6 +48,7 @@ export interface LiveKitTrackPublicationLike {
   isSubscribed?: boolean;
   streamState?: Track.StreamState | string;
   setVideoQuality?: (quality: VideoQuality) => void;
+  setEnabled?: (enabled: boolean) => void;
   track?: AttachableMediaTrack | null;
 }
 
@@ -113,13 +118,30 @@ export interface LiveKitControllerOptions {
   fallbackUrl?: string;
   initialMedia?: PreJoinMediaChoice;
   initialLowBandwidthMode?: boolean;
+  initialBandwidthMode?: BandwidthPreferenceMode;
   speakerHoldMs?: number;
+  statsPollIntervalMs?: number;
   onStateChange?: (snapshot: LiveKitConnectionSnapshot) => void;
   onMediaChange?: (media: LiveKitMediaSnapshot) => void;
 }
 
+const TIER_ORDER: Record<MediaQualityTier, number> = {
+  audio_only: 0,
+  low: 1,
+  balanced: 2,
+  hd: 3,
+};
+
+export interface MeasuredWebRtcNetworkSample {
+  availableBitrateKbps?: number | null;
+  packetLossRatio?: number | null;
+  rttMs?: number | null;
+  qualityLimitationReason?: string | null;
+}
+
 export function createInitialLiveKitSnapshot(): LiveKitConnectionSnapshot {
   const initialConstrained = detectConstrainedNetwork();
+  const initialTier: MediaQualityTier = initialConstrained ? 'low' : 'hd';
   return {
     status: 'idle',
     roomName: null,
@@ -131,8 +153,12 @@ export function createInitialLiveKitSnapshot(): LiveKitConnectionSnapshot {
     errorMessage: null,
     attemptId: 0,
     connectionQuality: 'unknown',
+    bandwidthMode: 'auto',
+    currentVideoTier: initialTier,
     lowBandwidthMode: initialConstrained,
-    autoLowBandwidthActive: false,
+    autoLowBandwidthActive: initialConstrained,
+    networkRttMs: null,
+    packetLossPct: null,
   };
 }
 
@@ -408,10 +434,21 @@ export class LiveKitRoomController {
   private intendedCameraEnabled: boolean;
   private activeDeviceIds: Record<'audioinput' | 'videoinput' | 'audiooutput', string>;
 
-  // Long-distance WAN congestion & adaptive quality state
-  private manualLowBandwidthMode: boolean | null;
-  private autoLowBandwidthActive = false;
-  private qualityRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  // Long-distance WAN congestion & adaptive speed-based quality state
+  private bandwidthMode: BandwidthPreferenceMode;
+  private currentVideoTier: MediaQualityTier;
+  private localConnectionQuality: LiveKitNetworkQuality = 'unknown';
+  private networkRttMs: number | null = null;
+  private packetLossPct: number | null = null;
+  private lastAvailableBitrateKbps: number | null = null;
+  private lastPacketLossRatio: number | null = null;
+  private lastQualityLimitationReason: string | null = null;
+  private consecutiveUpgradeSamples = 0;
+  private isLocalUpstreamPausedByTier = false;
+  private statsPollIntervalMs: number;
+  private statsPollTimer: ReturnType<typeof setInterval> | null = null;
+  private lastSenderLossBaseline: { sent: number; lost: number } | null = null;
+  private lastInboundLossBaseline: { received: number; lost: number } | null = null;
   private navigatorConnectionCleanup: (() => void) | null = null;
   private readonly participantQualities = new Map<string, LiveKitNetworkQuality>();
   private readonly pausedVideoTrackSids = new Set<string>();
@@ -430,10 +467,16 @@ export class LiveKitRoomController {
   constructor(options: LiveKitControllerOptions) {
     this.options = options;
     this.speakerHoldMs = options.speakerHoldMs ?? 350;
+    this.statsPollIntervalMs = options.statsPollIntervalMs ?? 2_500;
     this.intendedMicEnabled = Boolean(options.initialMedia?.micEnabled);
     this.intendedCameraEnabled = Boolean(options.initialMedia?.cameraEnabled);
-    this.manualLowBandwidthMode =
-      options.initialLowBandwidthMode !== undefined ? options.initialLowBandwidthMode : null;
+    this.bandwidthMode =
+      options.initialBandwidthMode ?? (options.initialLowBandwidthMode ? 'saver' : 'auto');
+    this.currentVideoTier = computeAdaptiveQualityTier({
+      mode: this.bandwidthMode,
+      connectionQuality: 'good',
+      networkHintConstrained: detectConstrainedNetwork(),
+    });
     this.activeDeviceIds = {
       audioinput: options.initialMedia?.audioInputDeviceId || '',
       videoinput: options.initialMedia?.videoInputDeviceId || '',
@@ -441,7 +484,12 @@ export class LiveKitRoomController {
     };
     this.snapshot = {
       ...this.snapshot,
+      bandwidthMode: this.bandwidthMode,
+      currentVideoTier: this.currentVideoTier,
       lowBandwidthMode: this.isLowBandwidthActive(),
+      autoLowBandwidthActive:
+        this.bandwidthMode === 'auto' &&
+        (this.currentVideoTier === 'low' || this.currentVideoTier === 'audio_only'),
     };
     this.mediaSnapshot = createInitialLiveKitMediaSnapshot(options.initialMedia);
   }
@@ -567,57 +615,126 @@ export class LiveKitRoomController {
   }
 
   private isLowBandwidthActive(): boolean {
-    if (this.manualLowBandwidthMode !== null) {
-      return this.manualLowBandwidthMode;
-    }
-    return this.autoLowBandwidthActive || detectConstrainedNetwork();
+    return (
+      this.bandwidthMode !== 'auto' ||
+      this.currentVideoTier === 'low' ||
+      this.currentVideoTier === 'audio_only'
+    );
   }
 
   private clearNetworkAdaptationState(): void {
-    if (this.qualityRecoveryTimer) {
-      clearTimeout(this.qualityRecoveryTimer);
-      this.qualityRecoveryTimer = null;
+    if (this.statsPollTimer) {
+      clearInterval(this.statsPollTimer);
+      this.statsPollTimer = null;
     }
     if (this.navigatorConnectionCleanup) {
       this.navigatorConnectionCleanup();
       this.navigatorConnectionCleanup = null;
     }
-    this.autoLowBandwidthActive = false;
+    this.localConnectionQuality = 'unknown';
+    this.networkRttMs = null;
+    this.packetLossPct = null;
+    this.lastAvailableBitrateKbps = null;
+    this.lastPacketLossRatio = null;
+    this.lastQualityLimitationReason = null;
+    this.consecutiveUpgradeSamples = 0;
+    this.isLocalUpstreamPausedByTier = false;
+    this.lastSenderLossBaseline = null;
+    this.lastInboundLossBaseline = null;
+    this.currentVideoTier = computeAdaptiveQualityTier({
+      mode: this.bandwidthMode,
+      connectionQuality: 'good',
+      networkHintConstrained: detectConstrainedNetwork(),
+    });
     this.participantQualities.clear();
     this.pausedVideoTrackSids.clear();
     this.pausedVideoParticipantIds.clear();
   }
 
-  private applyRemotePublicationQuality(
+  private toSdkVideoQuality(level: 'high' | 'medium' | 'low'): VideoQuality {
+    if (level === 'high') return VideoQuality.HIGH;
+    if (level === 'medium') return VideoQuality.MEDIUM;
+    return VideoQuality.LOW;
+  }
+
+  private applyRemotePublicationForTier(
     pub: LiveKitTrackPublicationLike | undefined,
-    constrained: boolean
+    tier: MediaQualityTier
   ): void {
-    if (!pub || pub.kind !== 'video' || typeof pub.setVideoQuality !== 'function') {
-      return;
-    }
+    if (!pub || pub.kind !== 'video') return;
     const isScreen = pub.source === Track.Source.ScreenShare || pub.source === 'screen_share';
+    const spec = getMediaQualityTierSpec(tier, isMobileClient());
+
     try {
-      pub.setVideoQuality(
-        constrained
-          ? isScreen
-            ? VideoQuality.MEDIUM
-            : VideoQuality.LOW
-          : VideoQuality.HIGH
-      );
+      if (isScreen) {
+        const disableScreen = this.bandwidthMode === 'audio_only';
+        if (typeof pub.setEnabled === 'function') {
+          pub.setEnabled(!disableScreen);
+        }
+        if (!disableScreen && typeof pub.setVideoQuality === 'function') {
+          pub.setVideoQuality(
+            tier === 'low' || tier === 'audio_only' ? VideoQuality.MEDIUM : VideoQuality.HIGH
+          );
+        }
+        return;
+      }
+
+      if (typeof pub.setEnabled === 'function') {
+        pub.setEnabled(!spec.pauseVideoStreams);
+      }
+      if (!spec.pauseVideoStreams && typeof pub.setVideoQuality === 'function') {
+        pub.setVideoQuality(this.toSdkVideoQuality(spec.remoteVideoQuality));
+      }
     } catch {
       // Ignore mocked or unsubscribed publication quality errors
     }
   }
 
-  private applyBandwidthPolicyToRoom(room: LiveKitRoomLike | null, attemptId: number): void {
+  private applyAudioPriorityParameters(room: LiveKitRoomLike, tier: MediaQualityTier): void {
+    if (!room.localParticipant) return;
+    const micPub = findTrackPublication(room.localParticipant, Track.Source.Microphone);
+    const micTrack = micPub?.track as
+      | (AttachableMediaTrack & {
+          sender?: RTCRtpSender;
+        })
+      | null
+      | undefined;
+
+    if (!micTrack?.sender || typeof micTrack.sender.getParameters !== 'function') {
+      return;
+    }
+
+    const spec = getMediaQualityTierSpec(tier, isMobileClient());
+    try {
+      const params = micTrack.sender.getParameters();
+      if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
+        const primary = params.encodings[0] as RTCRtpEncodingParameters & {
+          networkPriority?: string;
+        };
+        if (primary) {
+          primary.priority = 'high';
+          primary.networkPriority = 'high';
+          primary.maxBitrate = spec.audioMaxBitrate;
+          void micTrack.sender.setParameters(params).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Ignore browser-specific RTCRtpSender audio parameter limitations
+    }
+  }
+
+  private applyTierToRoom(
+    room: LiveKitRoomLike | null,
+    attemptId: number,
+    tier: MediaQualityTier
+  ): void {
     if (this.isDisposed || attemptId !== this.attemptCounter || this.activeRoom !== room || !room) {
       return;
     }
 
-    const constrained = this.isLowBandwidthActive();
-    const profile = getAdaptiveMediaPublishProfile({ constrained });
+    const spec = getMediaQualityTierSpec(tier, isMobileClient());
 
-    // 1. Scale subscribed remote video streams cleanly (keeps Opus voice flowing cleanly)
+    // 1. Scale / pause subscribed remote video tracks to keep voice clear
     if (room.remoteParticipants && typeof room.remoteParticipants.values === 'function') {
       for (const rawRemote of room.remoteParticipants.values()) {
         const remote = rawRemote as LiveKitParticipantLike | null;
@@ -625,78 +742,371 @@ export class LiveKitRoomController {
           continue;
         }
         for (const pub of remote.trackPublications.values()) {
-          this.applyRemotePublicationQuality(pub, constrained);
+          this.applyRemotePublicationForTier(pub, tier);
         }
       }
     }
 
-    // 2. Non-disruptively adapt active local camera capture & sender encoding ceiling
+    // 2. Adapt local camera capture resolution & LiveKit simulcast publishing ceiling natively
     if (room.localParticipant) {
       const camPub = findTrackPublication(room.localParticipant, Track.Source.Camera);
       const camTrack = camPub?.track as
         | (AttachableMediaTrack & {
             mediaStreamTrack?: MediaStreamTrack;
-            sender?: RTCRtpSender;
+            setPublishingQuality?: (quality: VideoQuality) => void;
+            pauseUpstream?: () => Promise<void>;
+            resumeUpstream?: () => Promise<void>;
           })
         | null
         | undefined;
 
-      if (camTrack?.mediaStreamTrack && typeof camTrack.mediaStreamTrack.applyConstraints === 'function') {
-        try {
-          void camTrack.mediaStreamTrack
-            .applyConstraints({
-              width: { ideal: profile.cameraResolution.width },
-              height: { ideal: profile.cameraResolution.height },
-              frameRate: profile.cameraFrameRate,
-            })
-            .catch(() => undefined);
-        } catch {
-          // Ignore hardware constraint adjustment errors
-        }
-      }
-
-      if (camTrack?.sender && typeof camTrack.sender.getParameters === 'function') {
-        try {
-          const params = camTrack.sender.getParameters();
-          if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
-            const topEncoding = params.encodings[params.encodings.length - 1];
-            if (topEncoding) {
-              topEncoding.maxBitrate = profile.videoEncoding.maxBitrate;
-              topEncoding.maxFramerate = profile.videoEncoding.maxFramerate;
-              void camTrack.sender.setParameters(params).catch(() => undefined);
+      if (camTrack) {
+        if (spec.pauseVideoStreams) {
+          if (typeof camTrack.pauseUpstream === 'function' && !this.isLocalUpstreamPausedByTier) {
+            this.isLocalUpstreamPausedByTier = true;
+            void camTrack.pauseUpstream().catch(() => undefined);
+          } else if (typeof camTrack.setPublishingQuality === 'function') {
+            try {
+              camTrack.setPublishingQuality(VideoQuality.LOW);
+            } catch {
+              // Ignore mocked track quality errors
             }
           }
-        } catch {
-          // Ignore browser-specific RTCRtpSender parameter limitations
+        } else {
+          if (this.isLocalUpstreamPausedByTier && typeof camTrack.resumeUpstream === 'function') {
+            this.isLocalUpstreamPausedByTier = false;
+            void camTrack.resumeUpstream().catch(() => undefined);
+          } else {
+            this.isLocalUpstreamPausedByTier = false;
+          }
+
+          if (typeof camTrack.setPublishingQuality === 'function') {
+            try {
+              camTrack.setPublishingQuality(this.toSdkVideoQuality(spec.publishingQuality));
+            } catch {
+              // Ignore mocked track quality errors
+            }
+          }
+
+          if (
+            camTrack.mediaStreamTrack &&
+            typeof camTrack.mediaStreamTrack.applyConstraints === 'function'
+          ) {
+            try {
+              void camTrack.mediaStreamTrack
+                .applyConstraints({
+                  width: { ideal: spec.captureResolution.width },
+                  height: { ideal: spec.captureResolution.height },
+                  frameRate: spec.frameRate,
+                })
+                .catch(() => undefined);
+            } catch {
+              // Ignore hardware constraint adjustment errors
+            }
+          }
         }
       }
+    }
+
+    // 3. Always prioritize voice audio packets over video on browser & network queues
+    this.applyAudioPriorityParameters(room, tier);
+  }
+
+  private evaluateAndApplyAdaptiveTier(room: LiveKitRoomLike | null, attemptId: number): void {
+    const candidate = computeAdaptiveQualityTier({
+      mode: this.bandwidthMode,
+      connectionQuality: this.localConnectionQuality,
+      availableBitrateKbps: this.lastAvailableBitrateKbps,
+      packetLossRatio: this.lastPacketLossRatio,
+      rttMs: this.networkRttMs,
+      qualityLimitationReason: this.lastQualityLimitationReason,
+      networkHintConstrained: detectConstrainedNetwork(),
+    });
+
+    const currentRank = TIER_ORDER[this.currentVideoTier];
+    const candidateRank = TIER_ORDER[candidate];
+    let resolvedTier = this.currentVideoTier;
+
+    if (this.bandwidthMode !== 'auto') {
+      this.consecutiveUpgradeSamples = 0;
+      resolvedTier = candidate;
+    } else if (candidateRank < currentRank) {
+      // Drop video quality immediately under congestion so speech audio stays uninterrupted
+      this.consecutiveUpgradeSamples = 0;
+      resolvedTier = candidate;
+    } else if (candidateRank > currentRank) {
+      // Promote gradually after 2 healthy probes (~5s) to prevent resolution flapping
+      this.consecutiveUpgradeSamples += 1;
+      if (this.consecutiveUpgradeSamples >= 2) {
+        this.consecutiveUpgradeSamples = 0;
+        resolvedTier = candidate;
+      }
+    } else {
+      this.consecutiveUpgradeSamples = 0;
+    }
+
+    const tierChanged = resolvedTier !== this.currentVideoTier;
+    this.currentVideoTier = resolvedTier;
+
+    this.updateSnapshot({
+      connectionQuality: this.localConnectionQuality,
+      bandwidthMode: this.bandwidthMode,
+      currentVideoTier: resolvedTier,
+      lowBandwidthMode: this.isLowBandwidthActive(),
+      autoLowBandwidthActive:
+        this.bandwidthMode === 'auto' && (resolvedTier === 'low' || resolvedTier === 'audio_only'),
+      networkRttMs: this.networkRttMs,
+      packetLossPct: this.packetLossPct,
+    });
+
+    if (tierChanged && room) {
+      this.applyTierToRoom(room, attemptId, resolvedTier);
+      this.syncMediaFromRoom(room, attemptId);
     }
   }
 
   /**
-   * Manually toggles (true/false) or resets to automatic (null) low-bandwidth Data Saver mode.
-   * Dynamically scales subscribed video layers + local camera uplink headroom without dropping audio.
+   * Feeds a live WebRTC stats sample into the adaptive tier controller.
+   * Exposed for real browser polling and deterministic unit testing.
    */
-  public setLowBandwidthMode(mode: boolean | null): boolean {
-    this.manualLowBandwidthMode = mode;
-    if (mode !== null && this.qualityRecoveryTimer) {
-      clearTimeout(this.qualityRecoveryTimer);
-      this.qualityRecoveryTimer = null;
+  public applyMeasuredNetworkSample(sample: MeasuredWebRtcNetworkSample): MediaQualityTier {
+    if (sample.availableBitrateKbps !== undefined) {
+      this.lastAvailableBitrateKbps = sample.availableBitrateKbps;
     }
-    if (mode === false) {
-      this.autoLowBandwidthActive = false;
+    if (sample.packetLossRatio !== undefined) {
+      this.lastPacketLossRatio = sample.packetLossRatio;
+      this.packetLossPct =
+        sample.packetLossRatio !== null
+          ? Math.round(Math.max(0, Math.min(1, sample.packetLossRatio)) * 1000) / 10
+          : null;
+    }
+    if (sample.rttMs !== undefined) {
+      this.networkRttMs = sample.rttMs !== null ? Math.round(sample.rttMs) : null;
+    }
+    if (sample.qualityLimitationReason !== undefined) {
+      this.lastQualityLimitationReason = sample.qualityLimitationReason;
     }
 
-    const active = this.isLowBandwidthActive();
+    this.evaluateAndApplyAdaptiveTier(this.activeRoom, this.attemptCounter);
+    return this.currentVideoTier;
+  }
+
+  private async pollWebRtcNetworkStats(room: LiveKitRoomLike, attemptId: number): Promise<void> {
+    if (this.isDisposed || attemptId !== this.attemptCounter || this.activeRoom !== room) {
+      return;
+    }
+
+    let availableBitrateKbps: number | null = this.lastAvailableBitrateKbps;
+    let packetLossRatio: number | null = this.lastPacketLossRatio;
+    let rttMs: number | null = this.networkRttMs;
+    let qualityLimitationReason: string | null = null;
+
+    try {
+      // 1. Inspect local video sender stats (LiveKit exposes rid targetBitrate, RTT, loss, limitation)
+      const camPub = room.localParticipant
+        ? findTrackPublication(room.localParticipant, Track.Source.Camera)
+        : undefined;
+      const camTrack = camPub?.track as
+        | (AttachableMediaTrack & {
+            getSenderStats?: () => Promise<Array<{
+              targetBitrate?: number;
+              roundTripTime?: number;
+              packetsSent?: number;
+              packetsLost?: number;
+              qualityLimitationReason?: string;
+            }>>;
+          })
+        | null
+        | undefined;
+
+      if (typeof camTrack?.getSenderStats === 'function') {
+        const videoStats = await camTrack.getSenderStats();
+        if (Array.isArray(videoStats) && videoStats.length > 0) {
+          let totalTargetBps = 0;
+          let sent = 0;
+          let lost = 0;
+          for (const s of videoStats) {
+            if (typeof s.targetBitrate === 'number' && s.targetBitrate > 0) {
+              totalTargetBps += s.targetBitrate;
+            }
+            if (typeof s.packetsSent === 'number') sent += s.packetsSent;
+            if (typeof s.packetsLost === 'number') lost += s.packetsLost;
+            if (typeof s.roundTripTime === 'number' && s.roundTripTime > 0) {
+              rttMs = s.roundTripTime * 1000;
+            }
+            if (s.qualityLimitationReason && s.qualityLimitationReason !== 'none') {
+              qualityLimitationReason = s.qualityLimitationReason;
+            }
+          }
+          if (totalTargetBps > 0) {
+            availableBitrateKbps = totalTargetBps / 1000;
+          }
+          if (sent > 0 && this.lastSenderLossBaseline) {
+            const dSent = sent - this.lastSenderLossBaseline.sent;
+            const dLost = Math.max(0, lost - this.lastSenderLossBaseline.lost);
+            if (dSent > 10) {
+              packetLossRatio = dLost / (dSent + dLost);
+            }
+          }
+          this.lastSenderLossBaseline = { sent, lost };
+        }
+      }
+
+      // 2. Inspect local audio sender stats (works even when camera is off!)
+      const micPub = room.localParticipant
+        ? findTrackPublication(room.localParticipant, Track.Source.Microphone)
+        : undefined;
+      const micTrack = micPub?.track as
+        | (AttachableMediaTrack & {
+            getSenderStats?: () => Promise<
+              | {
+                  roundTripTime?: number;
+                  packetsSent?: number;
+                  packetsLost?: number;
+                }
+              | undefined
+            >;
+          })
+        | null
+        | undefined;
+
+      if (typeof micTrack?.getSenderStats === 'function') {
+        const audioStats = await micTrack.getSenderStats();
+        if (audioStats) {
+          if (typeof audioStats.roundTripTime === 'number' && audioStats.roundTripTime > 0) {
+            rttMs = audioStats.roundTripTime * 1000;
+          }
+          if (!camPub && typeof audioStats.packetsSent === 'number') {
+            const sent = audioStats.packetsSent;
+            const lost = audioStats.packetsLost ?? 0;
+            if (this.lastSenderLossBaseline) {
+              const dSent = sent - this.lastSenderLossBaseline.sent;
+              const dLost = Math.max(0, lost - this.lastSenderLossBaseline.lost);
+              if (dSent > 10) {
+                packetLossRatio = dLost / (dSent + dLost);
+              }
+            }
+            this.lastSenderLossBaseline = { sent, lost };
+          }
+        }
+      }
+
+      // 3. Inspect receiver RTCStatsReport on first active remote track for ICE BWE & RTT
+      if (room.remoteParticipants && typeof room.remoteParticipants.values === 'function') {
+        for (const rawRemote of room.remoteParticipants.values()) {
+          const remote = rawRemote as LiveKitParticipantLike | null;
+          if (!remote) continue;
+          const pub =
+            findTrackPublication(remote, Track.Source.Camera) ??
+            findTrackPublication(remote, Track.Source.Microphone);
+          const remoteTrack = pub?.track as
+            | (AttachableMediaTrack & { getRTCStatsReport?: () => Promise<RTCStatsReport | undefined> })
+            | null
+            | undefined;
+          if (typeof remoteTrack?.getRTCStatsReport === 'function') {
+            const report = await remoteTrack.getRTCStatsReport();
+            if (report && typeof report.forEach === 'function') {
+              let rxReceived = 0;
+              let rxLost = 0;
+              report.forEach((stat: Record<string, unknown>) => {
+                if (stat.type === 'candidate-pair' && (stat.nominated === true || stat.state === 'succeeded')) {
+                  const incBps = stat.availableIncomingBitrate;
+                  const outBps = stat.availableOutgoingBitrate;
+                  const candRtt = stat.currentRoundTripTime;
+                  if (typeof incBps === 'number' && incBps > 0) {
+                    availableBitrateKbps =
+                      availableBitrateKbps !== null
+                        ? Math.min(availableBitrateKbps, incBps / 1000)
+                        : incBps / 1000;
+                  } else if (typeof outBps === 'number' && outBps > 0 && availableBitrateKbps === null) {
+                    availableBitrateKbps = outBps / 1000;
+                  }
+                  if (typeof candRtt === 'number' && candRtt > 0) {
+                    rttMs = candRtt * 1000;
+                  }
+                } else if (stat.type === 'inbound-rtp') {
+                  if (typeof stat.packetsReceived === 'number') rxReceived += stat.packetsReceived;
+                  if (typeof stat.packetsLost === 'number') rxLost += stat.packetsLost;
+                }
+              });
+              if (rxReceived > 0 && this.lastInboundLossBaseline) {
+                const dRx = rxReceived - this.lastInboundLossBaseline.received;
+                const dLost = Math.max(0, rxLost - this.lastInboundLossBaseline.lost);
+                if (dRx > 10) {
+                  const rxLossRatio = dLost / (dRx + dLost);
+                  packetLossRatio =
+                    packetLossRatio !== null ? Math.max(packetLossRatio, rxLossRatio) : rxLossRatio;
+                }
+              }
+              if (rxReceived > 0) {
+                this.lastInboundLossBaseline = { received: rxReceived, lost: rxLost };
+              }
+            }
+            break;
+          }
+        }
+      }
+    } catch {
+      // Ignore transient getStats() errors during track switches
+    }
+
+    if (this.isDisposed || attemptId !== this.attemptCounter || this.activeRoom !== room) {
+      return;
+    }
+
+    this.applyMeasuredNetworkSample({
+      availableBitrateKbps,
+      packetLossRatio,
+      rttMs,
+      qualityLimitationReason,
+    });
+  }
+
+  /**
+   * Switches bandwidth preference mode explicitly ('auto' | 'saver' | 'audio_only')
+   * and immediately adjusts remote/local video resolution & priority audio settings.
+   */
+  public setBandwidthMode(mode: BandwidthPreferenceMode): MediaQualityTier {
+    this.bandwidthMode = mode;
+    this.consecutiveUpgradeSamples = 0;
+    const nextTier = computeAdaptiveQualityTier({
+      mode: this.bandwidthMode,
+      connectionQuality: this.localConnectionQuality,
+      availableBitrateKbps: this.lastAvailableBitrateKbps,
+      packetLossRatio: this.lastPacketLossRatio,
+      rttMs: this.networkRttMs,
+      qualityLimitationReason: this.lastQualityLimitationReason,
+      networkHintConstrained: detectConstrainedNetwork(),
+    });
+    this.currentVideoTier = nextTier;
     this.updateSnapshot({
-      lowBandwidthMode: active,
-      autoLowBandwidthActive: this.autoLowBandwidthActive,
+      bandwidthMode: this.bandwidthMode,
+      currentVideoTier: nextTier,
+      lowBandwidthMode: this.isLowBandwidthActive(),
+      autoLowBandwidthActive:
+        this.bandwidthMode === 'auto' && (nextTier === 'low' || nextTier === 'audio_only'),
     });
 
     if (this.activeRoom) {
-      this.applyBandwidthPolicyToRoom(this.activeRoom, this.attemptCounter);
+      this.applyTierToRoom(this.activeRoom, this.attemptCounter, nextTier);
+      this.syncMediaFromRoom(this.activeRoom, this.attemptCounter);
     }
-    return active;
+    return nextTier;
+  }
+
+  /**
+   * Backwards-compatible boolean toggle for Data Saver mode (`true` -> 'saver', `false`/`null` -> 'auto').
+   */
+  public setLowBandwidthMode(mode: boolean | null): boolean {
+    const nextMode: BandwidthPreferenceMode = mode === true ? 'saver' : 'auto';
+    if (mode === false) {
+      this.localConnectionQuality =
+        this.localConnectionQuality === 'poor' || this.localConnectionQuality === 'lost'
+          ? 'good'
+          : this.localConnectionQuality;
+    }
+    this.setBandwidthMode(nextMode);
+    return this.isLowBandwidthActive();
   }
 
   private detachListeners(room: LiveKitRoomLike | null): void {
@@ -749,8 +1159,12 @@ export class LiveKitRoomController {
     if (!this.isDisposed) {
       this.updateSnapshot({
         connectionQuality: 'unknown',
+        bandwidthMode: this.bandwidthMode,
+        currentVideoTier: this.currentVideoTier,
         lowBandwidthMode: this.isLowBandwidthActive(),
         autoLowBandwidthActive: false,
+        networkRttMs: null,
+        packetLossPct: null,
       });
       this.updateMediaSnapshot({
         localMicPublished: false,
@@ -820,7 +1234,8 @@ export class LiveKitRoomController {
       !isLocal &&
       Boolean(camPub) &&
       !camPub?.isMuted &&
-      (camPub?.streamState === Track.StreamState.Paused ||
+      (this.currentVideoTier === 'audio_only' ||
+        camPub?.streamState === Track.StreamState.Paused ||
         camPub?.streamState === 'paused' ||
         (camPub?.trackSid ? this.pausedVideoTrackSids.has(camPub.trackSid) : false) ||
         this.pausedVideoParticipantIds.has(participant.identity));
@@ -833,13 +1248,13 @@ export class LiveKitRoomController {
       isSpeaking,
       audioLevel: typeof participant.audioLevel === 'number' ? participant.audioLevel : 0,
       isMicEnabled,
-      isCameraEnabled,
+      isCameraEnabled: isLocal ? isCameraEnabled : isCameraEnabled && !isVideoPausedByNetwork,
       isScreenSharing,
       hasAudioTrack: Boolean(rawAudioTrack),
-      hasVideoTrack: Boolean(rawVideoTrack),
+      hasVideoTrack: Boolean(rawVideoTrack) && (isLocal || !isVideoPausedByNetwork),
       ...(connectionQuality ? { connectionQuality } : {}),
       ...(isVideoPausedByNetwork ? { isVideoPausedByNetwork: true } : {}),
-      videoTrack: isCameraEnabled ? rawVideoTrack : null,
+      videoTrack: isCameraEnabled && (isLocal || !isVideoPausedByNetwork) ? rawVideoTrack : null,
       audioTrack: rawAudioTrack,
       screenShareTrack: rawScreenTrack,
       screenShareAudioTrack: rawScreenAudioTrack,
@@ -1044,15 +1459,12 @@ export class LiveKitRoomController {
     bind(RoomEvent.TrackUnpublished, sync);
     bind(RoomEvent.TrackSubscribed, (trackRaw?: unknown, publicationRaw?: unknown) => {
       const pub = publicationRaw as LiveKitTrackPublicationLike | undefined;
-      const constrained = this.isLowBandwidthActive();
       applyAdaptiveReceiverHint(
         trackRaw,
         pub?.source,
-        getAdaptiveMediaPublishProfile({ constrained })
+        getAdaptiveMediaPublishProfile({ tier: this.currentVideoTier })
       );
-      if (constrained) {
-        this.applyRemotePublicationQuality(pub, true);
-      }
+      this.applyRemotePublicationForTier(pub, this.currentVideoTier);
       sync();
     });
     bind(RoomEvent.TrackUnsubscribed, (_trackRaw?: unknown, publicationRaw?: unknown) => {
@@ -1065,9 +1477,7 @@ export class LiveKitRoomController {
     bind(RoomEvent.TrackMuted, sync);
     bind(RoomEvent.TrackUnmuted, sync);
     bind(RoomEvent.LocalTrackPublished, () => {
-      if (this.isLowBandwidthActive()) {
-        this.applyBandwidthPolicyToRoom(room, attemptId);
-      }
+      this.applyTierToRoom(room, attemptId, this.currentVideoTier);
       sync();
     });
     bind(RoomEvent.LocalTrackUnpublished, sync);
@@ -1087,37 +1497,8 @@ export class LiveKitRoomController {
           participant.identity === room.localParticipant.identity);
 
       if (isLocalParticipant) {
-        if (quality === 'poor' || quality === 'lost') {
-          if (this.qualityRecoveryTimer) {
-            clearTimeout(this.qualityRecoveryTimer);
-            this.qualityRecoveryTimer = null;
-          }
-          if (!this.autoLowBandwidthActive) {
-            this.autoLowBandwidthActive = true;
-            this.applyBandwidthPolicyToRoom(room, attemptId);
-          }
-        } else if (quality === 'good' || quality === 'excellent') {
-          if (this.autoLowBandwidthActive && !this.qualityRecoveryTimer) {
-            this.qualityRecoveryTimer = setTimeout(() => {
-              this.qualityRecoveryTimer = null;
-              if (this.isDisposed || attemptId !== this.attemptCounter || this.activeRoom !== room) {
-                return;
-              }
-              this.autoLowBandwidthActive = false;
-              this.applyBandwidthPolicyToRoom(room, attemptId);
-              this.updateSnapshot({
-                lowBandwidthMode: this.isLowBandwidthActive(),
-                autoLowBandwidthActive: false,
-              });
-            }, 6_000);
-          }
-        }
-
-        this.updateSnapshot({
-          connectionQuality: quality,
-          lowBandwidthMode: this.isLowBandwidthActive(),
-          autoLowBandwidthActive: this.autoLowBandwidthActive,
-        });
+        this.localConnectionQuality = quality;
+        this.evaluateAndApplyAdaptiveTier(room, attemptId);
       }
 
       sync();
@@ -1434,15 +1815,22 @@ export class LiveKitRoomController {
       }
       const targetDeviceId = deviceId ?? (this.activeDeviceIds.videoinput || undefined);
 
-      const constrained = this.isLowBandwidthActive();
       try {
         await room.localParticipant.setCameraEnabled(
           enabled,
           enabled
             ? {
                 ...(targetDeviceId ? { deviceId: targetDeviceId } : {}),
-                resolution: getPreferredCameraResolution(undefined, constrained),
-                frameRate: getPreferredCameraFrameRate(undefined, constrained),
+                resolution: getPreferredCameraResolution(
+                  undefined,
+                  this.isLowBandwidthActive(),
+                  this.currentVideoTier
+                ),
+                frameRate: getPreferredCameraFrameRate(
+                  undefined,
+                  this.isLowBandwidthActive(),
+                  this.currentVideoTier
+                ),
               }
             : undefined
         );
@@ -1459,6 +1847,9 @@ export class LiveKitRoomController {
           isTogglingCamera: false,
           ...(enabled ? { cameraPermission: 'granted' as const } : {}),
         });
+        if (enabled) {
+          this.applyTierToRoom(room, attemptId, this.currentVideoTier);
+        }
         this.syncMediaFromRoom(room, attemptId);
         return true;
       } catch (err) {
@@ -1841,8 +2232,10 @@ export class LiveKitRoomController {
         errorMessage: null,
       });
 
-      const constrained = this.isLowBandwidthActive();
-      const mediaProfile = getAdaptiveMediaPublishProfile({ constrained });
+      const mediaProfile = getAdaptiveMediaPublishProfile({
+        constrained: this.isLowBandwidthActive(),
+        tier: this.currentVideoTier,
+      });
       const room = this.options.createRoom
         ? this.options.createRoom()
         : (new Room({
@@ -1859,7 +2252,7 @@ export class LiveKitRoomController {
               screenShareSimulcastLayers: [VideoPresets.h360],
               degradationPreference: mediaProfile.degradationPreference,
               audioPreset: {
-                ...AudioPresets.speech,
+                maxBitrate: mediaProfile.audioMaxBitrate,
                 priority: mediaProfile.audioPriority,
               },
               dtx: mediaProfile.dtx,
@@ -1894,9 +2287,7 @@ export class LiveKitRoomController {
             if (this.isDisposed || attemptId !== this.attemptCounter || this.activeRoom !== room) {
               return;
             }
-            const nextActive = this.isLowBandwidthActive();
-            this.updateSnapshot({ lowBandwidthMode: nextActive });
-            this.applyBandwidthPolicyToRoom(room, attemptId);
+            this.evaluateAndApplyAdaptiveTier(room, attemptId);
           };
           navConn.addEventListener('change', onNetworkChange);
           this.navigatorConnectionCleanup = () => {
@@ -1920,6 +2311,10 @@ export class LiveKitRoomController {
         return;
       }
 
+      this.localConnectionQuality = room.localParticipant?.connectionQuality
+        ? normalizeConnectionQuality(room.localParticipant.connectionQuality)
+        : 'good';
+
       this.updateSnapshot({
         status: 'connected',
         roomName: bundle.roomName,
@@ -1927,19 +2322,29 @@ export class LiveKitRoomController {
         livekitUrl: targetUrl,
         remoteParticipantCount: room.remoteParticipants?.size ?? 0,
         connectedAt: new Date().toISOString(),
-        connectionQuality: room.localParticipant?.connectionQuality
-          ? normalizeConnectionQuality(room.localParticipant.connectionQuality)
-          : 'good',
+        connectionQuality: this.localConnectionQuality,
+        bandwidthMode: this.bandwidthMode,
+        currentVideoTier: this.currentVideoTier,
         lowBandwidthMode: this.isLowBandwidthActive(),
-        autoLowBandwidthActive: this.autoLowBandwidthActive,
+        autoLowBandwidthActive:
+          this.bandwidthMode === 'auto' &&
+          (this.currentVideoTier === 'low' || this.currentVideoTier === 'audio_only'),
+        networkRttMs: this.networkRttMs,
+        packetLossPct: this.packetLossPct,
         errorCode: null,
         errorMessage: null,
       });
 
       this.syncMediaFromRoom(room, attemptId);
       await this.applyInitialMediaAfterConnect(room, attemptId);
-      if (this.isLowBandwidthActive()) {
-        this.applyBandwidthPolicyToRoom(room, attemptId);
+      this.applyTierToRoom(room, attemptId, this.currentVideoTier);
+
+      if (this.statsPollIntervalMs > 0) {
+        const pollTimer = setInterval(() => {
+          void this.pollWebRtcNetworkStats(room, attemptId);
+        }, this.statsPollIntervalMs);
+        (pollTimer as { unref?: () => void }).unref?.();
+        this.statsPollTimer = pollTimer;
       }
     } catch (err) {
       console.warn('[LiveKitRoomController] connect error:', (err as Error)?.message || err);

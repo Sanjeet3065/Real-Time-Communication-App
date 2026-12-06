@@ -2,10 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyMediaDeviceError,
+  computeAdaptiveQualityTier,
   computeVideoGridLayout,
   detectConstrainedNetwork,
   enumerateAvailableDevices,
   getAdaptiveMediaPublishProfile,
+  getMediaQualityTierSpec,
   getPreferredCameraFrameRate,
   getPreferredCameraResolution,
   isAudioOutputSelectionSupported,
@@ -142,13 +144,14 @@ describe('Phase 10 Media Devices, Error Classification & Grid Layout Utilities',
     assert.match(denied.message, /Screen sharing permission was denied/i);
   });
 
-  it('8. getAdaptiveMediaPublishProfile enables adaptive streaming, un-clamped NetEq jitter buffering, and WAN-safe simulcast tiers', () => {
+  it('8. getAdaptiveMediaPublishProfile enables 720p-ready simulcast ladder, continuous speech audio (dtx=false, red=true), and adaptive NetEq buffering', () => {
     const mobileUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36';
     const desktopUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36';
 
     const mobileProfile = getAdaptiveMediaPublishProfile({ userAgent: mobileUa, constrained: false });
     assert.strictEqual(mobileProfile.isMobile, true);
     assert.strictEqual(mobileProfile.isConstrainedNetwork, false);
+    assert.strictEqual(mobileProfile.initialTier, 'hd');
     assert.deepStrictEqual(mobileProfile.adaptiveStream, {
       pixelDensity: 1,
       pauseVideoInBackground: true,
@@ -157,28 +160,33 @@ describe('Phase 10 Media Devices, Error Classification & Grid Layout Utilities',
     assert.strictEqual(mobileProfile.degradationPreference, 'maintain-framerate');
     assert.strictEqual(mobileProfile.videoCodec, 'vp8');
     assert.strictEqual(mobileProfile.simulcast, true);
-    assert.strictEqual(mobileProfile.dtx, true);
+    assert.strictEqual(mobileProfile.dtx, false);
     assert.strictEqual(mobileProfile.red, true);
+    assert.strictEqual(mobileProfile.audioMaxBitrate, 32_000);
     assert.strictEqual(mobileProfile.voiceIsolation, true);
-    assert.strictEqual(mobileProfile.videoEncoding.maxBitrate, 450_000);
-    assert.strictEqual(mobileProfile.videoEncoding.maxFramerate, 20);
+    assert.strictEqual(mobileProfile.videoEncoding.maxBitrate, 650_000);
+    assert.strictEqual(mobileProfile.videoEncoding.maxFramerate, 24);
     assert.deepStrictEqual(mobileProfile.videoSimulcastLayerNames, ['h90', 'h180']);
     assert.strictEqual(mobileProfile.audioPlayoutDelaySec, null);
     assert.strictEqual(mobileProfile.videoPlayoutDelaySec, null);
-    assert.deepStrictEqual(getPreferredCameraResolution(mobileUa), { width: 480, height: 640 });
-    assert.deepStrictEqual(getPreferredCameraFrameRate(mobileUa), { ideal: 20, max: 24 });
+    assert.deepStrictEqual(getPreferredCameraResolution(mobileUa), { width: 540, height: 720 });
+    assert.deepStrictEqual(getPreferredCameraFrameRate(mobileUa), { ideal: 24, max: 24 });
 
     const desktopProfile = getAdaptiveMediaPublishProfile({ userAgent: desktopUa, constrained: false });
     assert.strictEqual(desktopProfile.isMobile, false);
     assert.strictEqual(desktopProfile.isConstrainedNetwork, false);
+    assert.strictEqual(desktopProfile.initialTier, 'hd');
     assert.deepStrictEqual(desktopProfile.adaptiveStream, {
       pixelDensity: 1,
       pauseVideoInBackground: true,
     });
     assert.strictEqual(desktopProfile.subscriberAllowPause, true);
     assert.strictEqual(desktopProfile.degradationPreference, 'maintain-framerate');
-    assert.strictEqual(desktopProfile.videoEncoding.maxBitrate, 600_000);
-    assert.strictEqual(desktopProfile.videoEncoding.maxFramerate, 24);
+    assert.strictEqual(desktopProfile.dtx, false);
+    assert.strictEqual(desktopProfile.red, true);
+    assert.strictEqual(desktopProfile.audioMaxBitrate, 32_000);
+    assert.strictEqual(desktopProfile.videoEncoding.maxBitrate, 1_100_000);
+    assert.strictEqual(desktopProfile.videoEncoding.maxFramerate, 30);
     assert.deepStrictEqual(desktopProfile.videoSimulcastLayerNames, ['h180', 'h360']);
     assert.strictEqual(desktopProfile.screenShareEncoding.maxFramerate, 15);
     assert.strictEqual(desktopProfile.audioPriority, 'high');
@@ -186,11 +194,11 @@ describe('Phase 10 Media Devices, Error Classification & Grid Layout Utilities',
     assert.strictEqual(desktopProfile.screenShareEncoding.priority, 'low');
     assert.strictEqual(desktopProfile.audioPlayoutDelaySec, null);
     assert.strictEqual(desktopProfile.videoPlayoutDelaySec, null);
-    assert.deepStrictEqual(getPreferredCameraResolution(desktopUa), { width: 960, height: 540 });
-    assert.deepStrictEqual(getPreferredCameraFrameRate(desktopUa), { ideal: 24, max: 24 });
+    assert.deepStrictEqual(getPreferredCameraResolution(desktopUa), { width: 1280, height: 720 });
+    assert.deepStrictEqual(getPreferredCameraFrameRate(desktopUa), { ideal: 24, max: 30 });
   });
 
-  it('9. detectConstrainedNetwork and constrained publish profile gracefully step down video resolution & bitrate on slow links', () => {
+  it('9. detectConstrainedNetwork, computeAdaptiveQualityTier, and getMediaQualityTierSpec scale resolution across 4 internet-speed tiers while protecting voice', () => {
     const mobileUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36';
     const desktopUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0 Safari/537.36';
 
@@ -201,15 +209,51 @@ describe('Phase 10 Media Devices, Error Classification & Grid Layout Utilities',
     assert.strictEqual(detectConstrainedNetwork({ effectiveType: '4g', downlink: 1.2 }), true);
     assert.strictEqual(detectConstrainedNetwork({ effectiveType: '4g', rtt: 320 }), true);
 
+    assert.strictEqual(
+      computeAdaptiveQualityTier({ mode: 'auto', connectionQuality: 'excellent', availableBitrateKbps: 1_800, packetLossRatio: 0.002, rttMs: 55 }),
+      'hd'
+    );
+    assert.strictEqual(
+      computeAdaptiveQualityTier({ mode: 'auto', connectionQuality: 'good', availableBitrateKbps: 700, packetLossRatio: 0.02, rttMs: 140 }),
+      'balanced'
+    );
+    assert.strictEqual(
+      computeAdaptiveQualityTier({ mode: 'auto', connectionQuality: 'poor', availableBitrateKbps: 300 }),
+      'low'
+    );
+    assert.strictEqual(
+      computeAdaptiveQualityTier({ mode: 'auto', connectionQuality: 'good', availableBitrateKbps: 90 }),
+      'audio_only'
+    );
+    assert.strictEqual(
+      computeAdaptiveQualityTier({ mode: 'auto', connectionQuality: 'good', availableBitrateKbps: 900, packetLossRatio: 0.16 }),
+      'audio_only'
+    );
+    assert.strictEqual(
+      computeAdaptiveQualityTier({ mode: 'saver', connectionQuality: 'excellent', availableBitrateKbps: 2_500 }),
+      'low'
+    );
+    assert.strictEqual(
+      computeAdaptiveQualityTier({ mode: 'audio_only', connectionQuality: 'excellent', availableBitrateKbps: 2_500 }),
+      'audio_only'
+    );
+
+    const balancedSpec = getMediaQualityTierSpec('balanced', false);
+    assert.deepStrictEqual(balancedSpec.captureResolution, { width: 960, height: 540 });
+    assert.strictEqual(balancedSpec.videoMaxBitrate, 550_000);
+    assert.strictEqual(balancedSpec.audioMaxBitrate, 28_000);
+
     const constrainedDesktop = getAdaptiveMediaPublishProfile({
       userAgent: desktopUa,
       connection: { effectiveType: '3g', rtt: 300 },
     });
     assert.strictEqual(constrainedDesktop.isConstrainedNetwork, true);
+    assert.strictEqual(constrainedDesktop.initialTier, 'low');
     assert.deepStrictEqual(constrainedDesktop.cameraResolution, { width: 640, height: 360 });
-    assert.deepStrictEqual(constrainedDesktop.cameraFrameRate, { ideal: 15, max: 20 });
-    assert.strictEqual(constrainedDesktop.videoEncoding.maxBitrate, 320_000);
-    assert.deepStrictEqual(constrainedDesktop.videoSimulcastLayerNames, ['h90', 'h180']);
+    assert.deepStrictEqual(constrainedDesktop.cameraFrameRate, { ideal: 15, max: 18 });
+    assert.strictEqual(constrainedDesktop.videoEncoding.maxBitrate, 240_000);
+    assert.strictEqual(constrainedDesktop.audioMaxBitrate, 24_000);
+    assert.deepStrictEqual(constrainedDesktop.videoSimulcastLayerNames, ['h180', 'h360']);
     assert.strictEqual(constrainedDesktop.screenShareEncoding.maxFramerate, 10);
 
     const constrainedMobile = getAdaptiveMediaPublishProfile({
@@ -218,6 +262,6 @@ describe('Phase 10 Media Devices, Error Classification & Grid Layout Utilities',
     });
     assert.deepStrictEqual(constrainedMobile.cameraResolution, { width: 360, height: 480 });
     assert.deepStrictEqual(constrainedMobile.cameraFrameRate, { ideal: 15, max: 18 });
-    assert.strictEqual(constrainedMobile.videoEncoding.maxBitrate, 240_000);
+    assert.strictEqual(constrainedMobile.videoEncoding.maxBitrate, 180_000);
   });
 });

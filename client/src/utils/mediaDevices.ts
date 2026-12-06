@@ -1,4 +1,10 @@
-import type { MediaDeviceOption, MediaPermissionState } from '../types/meeting.ts';
+import type {
+  BandwidthPreferenceMode,
+  LiveKitNetworkQuality,
+  MediaDeviceOption,
+  MediaPermissionState,
+  MediaQualityTier,
+} from '../types/meeting.ts';
 
 export interface ClassifiedMediaError {
   permission: MediaPermissionState;
@@ -295,12 +301,42 @@ export type SimulcastLayerPresetKey = 'h90' | 'h180' | 'h216' | 'h360';
 export interface AdaptiveMediaProfileOptions {
   userAgent?: string;
   constrained?: boolean;
+  tier?: MediaQualityTier;
   connection?: NetworkConnectionLike | null;
+}
+
+export interface AdaptiveQualityMetrics {
+  mode: BandwidthPreferenceMode;
+  connectionQuality: LiveKitNetworkQuality;
+  availableBitrateKbps?: number | null;
+  packetLossRatio?: number | null;
+  rttMs?: number | null;
+  qualityLimitationReason?: string | null;
+  networkHintConstrained?: boolean;
+}
+
+export interface MediaQualityTierSpec {
+  tier: MediaQualityTier;
+  label: string;
+  captureResolution: {
+    width: number;
+    height: number;
+  };
+  frameRate: {
+    ideal: number;
+    max: number;
+  };
+  videoMaxBitrate: number;
+  publishingQuality: 'high' | 'medium' | 'low';
+  remoteVideoQuality: 'high' | 'medium' | 'low';
+  pauseVideoStreams: boolean;
+  audioMaxBitrate: number;
 }
 
 export interface AdaptiveMediaPublishProfile {
   isMobile: boolean;
   isConstrainedNetwork: boolean;
+  initialTier: MediaQualityTier;
   adaptiveStream:
     | boolean
     | {
@@ -330,9 +366,12 @@ export interface AdaptiveMediaPublishProfile {
   degradationPreference: 'maintain-framerate';
   videoCodec: 'vp8';
   simulcast: true;
-  dtx: true;
+  /** Disable DTX so soft speech starts never clip over cellular/400km WAN links. */
+  dtx: boolean;
+  /** Keep RFC 2198 RED enabled for strong packet-loss resilience on Opus speech. */
   red: true;
   stopMicTrackOnMute: false;
+  audioMaxBitrate: number;
   audioPriority: RTCPriorityType;
   voiceIsolation: boolean;
   /** null leaves native WebRTC NetEq/VCM adaptive jitter buffer enabled without clamping. */
@@ -361,9 +400,8 @@ export function detectConstrainedNetwork(connection?: NetworkConnectionLike | nu
   if (!navConn || typeof navConn !== 'object') return false;
   if (navConn.saveData === true) return true;
 
-  const effectiveType = typeof navConn.effectiveType === 'string'
-    ? navConn.effectiveType.toLowerCase()
-    : '';
+  const effectiveType =
+    typeof navConn.effectiveType === 'string' ? navConn.effectiveType.toLowerCase() : '';
   if (effectiveType === 'slow-2g' || effectiveType === '2g' || effectiveType === '3g') {
     return true;
   }
@@ -380,46 +418,167 @@ export function detectConstrainedNetwork(connection?: NetworkConnectionLike | nu
 }
 
 /**
- * Selects balanced capture resolution tailored for long-distance WAN reliability:
- * - Standard desktop uses crisp 960x540 (qHD) instead of heavy 720p to prevent uplink stalls
- * - Constrained / Data-Saver links step cleanly down to 360p (desktop) or 360x480 (mobile)
+ * Maps live connection quality, estimated WebRTC bitrate, packet loss, and RTT
+ * to a WhatsApp/Google-Meet-style video tier while fiercely protecting speech audio.
+ */
+export function computeAdaptiveQualityTier(metrics: AdaptiveQualityMetrics): MediaQualityTier {
+  if (metrics.mode === 'audio_only') {
+    return 'audio_only';
+  }
+
+  const loss =
+    typeof metrics.packetLossRatio === 'number' && Number.isFinite(metrics.packetLossRatio)
+      ? Math.max(0, metrics.packetLossRatio)
+      : null;
+  const kbps =
+    typeof metrics.availableBitrateKbps === 'number' &&
+    Number.isFinite(metrics.availableBitrateKbps) &&
+    metrics.availableBitrateKbps > 0
+      ? metrics.availableBitrateKbps
+      : null;
+  const rtt =
+    typeof metrics.rttMs === 'number' && Number.isFinite(metrics.rttMs) && metrics.rttMs >= 0
+      ? metrics.rttMs
+      : null;
+
+  // Severe packet loss, lost transport, or ultra-low bandwidth -> temporarily pause video
+  // so Opus + RED voice stays 100% intelligible without stuttering.
+  if (
+    metrics.connectionQuality === 'lost' ||
+    (loss !== null && loss >= 0.14) ||
+    (kbps !== null && kbps < 110)
+  ) {
+    return 'audio_only';
+  }
+
+  if (metrics.mode === 'saver') {
+    return 'low';
+  }
+
+  if (
+    metrics.connectionQuality === 'poor' ||
+    metrics.networkHintConstrained === true ||
+    metrics.qualityLimitationReason === 'cpu' ||
+    (loss !== null && loss >= 0.05) ||
+    (rtt !== null && rtt > 320) ||
+    (kbps !== null && kbps < 420)
+  ) {
+    return 'low';
+  }
+
+  if (
+    (metrics.connectionQuality === 'excellent' || metrics.connectionQuality === 'good') &&
+    (kbps === null || kbps >= 1_100) &&
+    (loss === null || loss < 0.015) &&
+    (rtt === null || rtt <= 160) &&
+    metrics.qualityLimitationReason !== 'bandwidth'
+  ) {
+    return 'hd';
+  }
+
+  return 'balanced';
+}
+
+/**
+ * Returns capture resolution, framerate, bitrate ceiling, SFU layer caps,
+ * and priority audio settings for the active quality tier.
+ */
+export function getMediaQualityTierSpec(
+  tier: MediaQualityTier,
+  mobile: boolean
+): MediaQualityTierSpec {
+  switch (tier) {
+    case 'hd':
+      return {
+        tier: 'hd',
+        label: 'HD (720p)',
+        captureResolution: mobile ? { width: 540, height: 720 } : { width: 1280, height: 720 },
+        frameRate: mobile ? { ideal: 24, max: 24 } : { ideal: 24, max: 30 },
+        videoMaxBitrate: mobile ? 650_000 : 1_100_000,
+        publishingQuality: 'high',
+        remoteVideoQuality: 'high',
+        pauseVideoStreams: false,
+        audioMaxBitrate: 32_000,
+      };
+    case 'balanced':
+      return {
+        tier: 'balanced',
+        label: 'Balanced (540p)',
+        captureResolution: mobile ? { width: 480, height: 640 } : { width: 960, height: 540 },
+        frameRate: mobile ? { ideal: 20, max: 24 } : { ideal: 24, max: 24 },
+        videoMaxBitrate: mobile ? 400_000 : 550_000,
+        publishingQuality: 'medium',
+        remoteVideoQuality: 'medium',
+        pauseVideoStreams: false,
+        audioMaxBitrate: 28_000,
+      };
+    case 'low':
+      return {
+        tier: 'low',
+        label: 'Smooth Low (360p/180p)',
+        captureResolution: mobile ? { width: 360, height: 480 } : { width: 640, height: 360 },
+        frameRate: { ideal: 15, max: 18 },
+        videoMaxBitrate: mobile ? 180_000 : 240_000,
+        publishingQuality: 'low',
+        remoteVideoQuality: 'low',
+        pauseVideoStreams: false,
+        audioMaxBitrate: 24_000,
+      };
+    case 'audio_only':
+      return {
+        tier: 'audio_only',
+        label: 'Audio Priority',
+        captureResolution: mobile ? { width: 240, height: 320 } : { width: 320, height: 180 },
+        frameRate: { ideal: 10, max: 12 },
+        videoMaxBitrate: 90_000,
+        publishingQuality: 'low',
+        remoteVideoQuality: 'low',
+        pauseVideoStreams: true,
+        audioMaxBitrate: 20_000,
+      };
+  }
+}
+
+/**
+ * Selects optimal camera capture resolution for the requested quality tier (default:
+ * crisp 720p desktop / 540x720 portrait mobile so dynacast & simulcast can scale up
+ * on fast connections and smoothly down to 360p/180p/90p on slow links).
  */
 export function getPreferredCameraResolution(
   userAgent?: string,
-  constrained = false
+  constrained = false,
+  tier?: MediaQualityTier
 ): {
   width: number;
   height: number;
 } {
-  if (isMobileClient(userAgent)) {
-    return constrained ? { width: 360, height: 480 } : { width: 480, height: 640 };
-  }
-  return constrained ? { width: 640, height: 360 } : { width: 960, height: 540 };
+  const mobile = isMobileClient(userAgent);
+  const resolvedTier: MediaQualityTier = tier ?? (constrained ? 'low' : 'hd');
+  return getMediaQualityTierSpec(resolvedTier, mobile).captureResolution;
 }
 
 /**
- * Bounds capture frame rate for smooth motion and encoder headroom on long-distance uplinks.
+ * Selects camera framerate aligned with the current network quality tier.
  */
 export function getPreferredCameraFrameRate(
   userAgent?: string,
-  constrained = false
+  constrained = false,
+  tier?: MediaQualityTier
 ): {
   ideal: number;
   max: number;
 } {
-  if (constrained) {
-    return isMobileClient(userAgent) ? { ideal: 15, max: 18 } : { ideal: 15, max: 20 };
-  }
-  return isMobileClient(userAgent) ? { ideal: 20, max: 24 } : { ideal: 24, max: 24 };
+  const mobile = isMobileClient(userAgent);
+  const resolvedTier: MediaQualityTier = tier ?? (constrained ? 'low' : 'hd');
+  return getMediaQualityTierSpec(resolvedTier, mobile).frameRate;
 }
 
 /**
- * Computes long-distance WAN-resilient LiveKit/WebRTC publishing & subscription defaults:
- * - Enables LiveKit AdaptiveStream (pixelDensity=1, background pause) + SFU congestion pausing
- *   so voice (`high` priority Opus + DTX/RED) stays clear instead of choking behind queued video
- * - Leaves receiver jitter buffers adaptive (`null`) so Chromium/Safari NetEq absorbs 400km+ WAN
- *   jitter smoothly without packet drops or audio chops
- * - Provides a seamless 3-tier simulcast ladder (`h180`/`h360`/`540p` desktop, `h90`/`h180`/`480p` mobile)
+ * Computes WhatsApp/Google-Meet-grade adaptive WebRTC profile:
+ * - Captures HD when unconstrained with full 3-layer simulcast (`h180`, `h360`, `h720` desktop;
+ *   `h90`, `h180`, `h540` mobile) so `dynacast` & `adaptiveStream` match internet speed continuously
+ * - Enables `subscriberAllowPause: true` & clears fixed jitter clamps so voice audio never starves
+ * - Disables `dtx` and keeps `RED` + `high` audio priority (32 kbps -> 20 kbps floor) for crystal speech
  */
 export function getAdaptiveMediaPublishProfile(
   userAgentOrOptions?: string | AdaptiveMediaProfileOptions
@@ -430,31 +589,29 @@ export function getAdaptiveMediaPublishProfile(
       : (userAgentOrOptions ?? {});
   const mobile = isMobileClient(opts.userAgent);
   const constrained = opts.constrained ?? detectConstrainedNetwork(opts.connection);
-  const cameraResolution = getPreferredCameraResolution(opts.userAgent, constrained);
-  const cameraFrameRate = getPreferredCameraFrameRate(opts.userAgent, constrained);
+  const initialTier: MediaQualityTier = opts.tier ?? (constrained ? 'low' : 'hd');
+  const tierSpec = getMediaQualityTierSpec(initialTier, mobile);
 
   return {
     isMobile: mobile,
     isConstrainedNetwork: constrained,
+    initialTier,
     adaptiveStream: {
       pixelDensity: 1,
       pauseVideoInBackground: true,
     },
     subscriberAllowPause: true,
-    cameraResolution,
-    cameraFrameRate,
-    videoEncoding: constrained
-      ? mobile
-        ? { maxBitrate: 240_000, maxFramerate: 18, priority: 'low' }
-        : { maxBitrate: 320_000, maxFramerate: 20, priority: 'low' }
-      : mobile
-        ? { maxBitrate: 450_000, maxFramerate: 20, priority: 'medium' }
-        : { maxBitrate: 600_000, maxFramerate: 24, priority: 'medium' },
-    videoSimulcastLayerNames:
-      mobile || constrained ? ['h90', 'h180'] : ['h180', 'h360'],
+    cameraResolution: tierSpec.captureResolution,
+    cameraFrameRate: tierSpec.frameRate,
+    videoEncoding: {
+      maxBitrate: tierSpec.videoMaxBitrate,
+      maxFramerate: tierSpec.frameRate.max,
+      priority: constrained ? 'low' : 'medium',
+    },
+    videoSimulcastLayerNames: mobile ? ['h90', 'h180'] : ['h180', 'h360'],
     screenShareEncoding: constrained
       ? {
-          maxBitrate: 700_000,
+          maxBitrate: 650_000,
           maxFramerate: 10,
           priority: 'low',
         }
@@ -466,9 +623,10 @@ export function getAdaptiveMediaPublishProfile(
     degradationPreference: 'maintain-framerate',
     videoCodec: 'vp8',
     simulcast: true,
-    dtx: true,
+    dtx: false,
     red: true,
     stopMicTrackOnMute: false,
+    audioMaxBitrate: tierSpec.audioMaxBitrate,
     audioPriority: 'high',
     voiceIsolation: true,
     audioPlayoutDelaySec: null,

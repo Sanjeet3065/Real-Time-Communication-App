@@ -21,9 +21,11 @@ import {
   PenTool,
   MoreHorizontal,
   Gauge,
+  Check,
 } from 'lucide-react';
 import { ReactionPicker } from './ReactionPicker';
 import type { AllowedReaction } from '@/types/chat';
+import type { BandwidthPreferenceMode } from '@/types/meeting';
 
 interface MeetingToolbarProps {
   isLiveKitConnected: boolean;
@@ -41,7 +43,9 @@ interface MeetingToolbarProps {
   isHost: boolean;
   participantCount: number;
   waitingCount: number;
+  bandwidthMode?: BandwidthPreferenceMode;
   isLowBandwidthMode?: boolean;
+  onSetBandwidthMode?: (mode: BandwidthPreferenceMode) => void;
   onToggleLowBandwidth?: () => void;
   // Phase 12 Chat & Reactions
   isChatOpen: boolean;
@@ -90,7 +94,9 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
   isHost,
   participantCount,
   waitingCount,
+  bandwidthMode = 'auto',
   isLowBandwidthMode = false,
+  onSetBandwidthMode,
   onToggleLowBandwidth,
   isChatOpen,
   unreadChatCount,
@@ -115,19 +121,25 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
   onRequestEndMeeting,
 }) => {
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+  const [isBandwidthMenuOpen, setIsBandwidthMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+  const bandwidthMenuRef = useRef<HTMLDivElement>(null);
   const reactionsTriggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (!isMoreMenuOpen) return;
+    if (!isMoreMenuOpen && !isBandwidthMenuOpen) return;
     const handleOutsideClick = (e: MouseEvent) => {
       if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
         setIsMoreMenuOpen(false);
+      }
+      if (bandwidthMenuRef.current && !bandwidthMenuRef.current.contains(e.target as Node)) {
+        setIsBandwidthMenuOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsMoreMenuOpen(false);
+        setIsBandwidthMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutsideClick);
@@ -136,7 +148,19 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
       document.removeEventListener('mousedown', handleOutsideClick);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isMoreMenuOpen]);
+  }, [isMoreMenuOpen, isBandwidthMenuOpen]);
+
+  const activeBandwidthMode: BandwidthPreferenceMode =
+    bandwidthMode !== 'auto' ? bandwidthMode : isLowBandwidthMode ? 'saver' : 'auto';
+
+  const handleSelectBandwidthMode = (nextMode: BandwidthPreferenceMode) => {
+    setIsBandwidthMenuOpen(false);
+    if (onSetBandwidthMode) {
+      onSetBandwidthMode(nextMode);
+    } else if (onToggleLowBandwidth) {
+      onToggleLowBandwidth();
+    }
+  };
 
   return (
     <footer
@@ -231,33 +255,90 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
           <span className="hidden lg:inline">Devices</span>
         </button>
 
-        {/* Data Saver / Audio-First Toggle (Desktop & Tablet directly; Phone via More menu) */}
-        {onToggleLowBandwidth && (
-          <button
-            type="button"
-            data-control="toggle-data-saver"
-            aria-pressed={isLowBandwidthMode}
-            aria-label={
-              isLowBandwidthMode
-                ? 'Disable Data Saver (restore standard video)'
-                : 'Enable Data Saver (prioritize clear audio on long-distance links)'
-            }
-            title={
-              isLowBandwidthMode
-                ? 'Data Saver On — click to restore standard video quality'
-                : 'Data Saver — lower video bitrate to keep audio & video smooth over slow or long-distance networks'
-            }
-            disabled={!isLiveKitConnected}
-            onClick={onToggleLowBandwidth}
-            className={`hidden sm:inline-flex items-center justify-center gap-1.5 px-2.5 lg:px-3 py-1.5 min-w-[40px] min-h-[40px] rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-[#5FA399] disabled:opacity-50 disabled:cursor-not-allowed ${
-              isLowBandwidthMode
-                ? 'bg-[#2F6F68] border-[#5FA399]/40 text-white hover:bg-[#255A54]'
-                : 'bg-[#1C1F24] border-white/10 text-white hover:bg-[#2B3038]'
-            }`}
-          >
-            <Gauge className="w-4 h-4 text-[#5FA399]" aria-hidden="true" />
-            <span className="hidden xl:inline">{isLowBandwidthMode ? 'Saver On' : 'Data Saver'}</span>
-          </button>
+        {/* Video Quality & Voice Priority Mode Selector (Desktop & Tablet directly; Phone via More menu) */}
+        {(onSetBandwidthMode || onToggleLowBandwidth) && (
+          <div ref={bandwidthMenuRef} className="hidden sm:inline-flex relative">
+            <button
+              type="button"
+              data-control="toggle-data-saver"
+              aria-haspopup={onSetBandwidthMode ? 'menu' : undefined}
+              aria-expanded={onSetBandwidthMode ? isBandwidthMenuOpen : undefined}
+              aria-pressed={activeBandwidthMode !== 'auto'}
+              aria-label="Video quality and clear-audio mode"
+              title="Adjust video resolution mode (Auto by internet speed, Data Saver, or Audio Only)"
+              disabled={!isLiveKitConnected}
+              onClick={() => {
+                if (onSetBandwidthMode) {
+                  setIsBandwidthMenuOpen((v) => !v);
+                } else {
+                  onToggleLowBandwidth?.();
+                }
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 px-2.5 lg:px-3 py-1.5 min-w-[40px] min-h-[40px] rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-[#5FA399] disabled:opacity-50 disabled:cursor-not-allowed ${
+                activeBandwidthMode !== 'auto'
+                  ? 'bg-[#2F6F68] border-[#5FA399]/40 text-white hover:bg-[#255A54]'
+                  : 'bg-[#1C1F24] border-white/10 text-white hover:bg-[#2B3038]'
+              }`}
+            >
+              <Gauge className="w-4 h-4 text-[#5FA399]" aria-hidden="true" />
+              <span className="hidden xl:inline">
+                {activeBandwidthMode === 'audio_only'
+                  ? 'Audio Only'
+                  : activeBandwidthMode === 'saver'
+                    ? 'Data Saver'
+                    : 'Auto Quality'}
+              </span>
+            </button>
+
+            {onSetBandwidthMode && isBandwidthMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Network quality mode"
+                className="fixed bottom-16 left-1/2 -translate-x-1/2 w-72 max-w-[calc(100vw-1.5rem)] p-2 bg-[#1C1F24] border border-white/15 rounded-2xl shadow-2xl space-y-1 z-50 text-white"
+              >
+                {(
+                  [
+                    {
+                      id: 'auto' as const,
+                      title: 'Auto (By Internet Speed)',
+                      desc: 'Switches 720p ↔ 540p ↔ 180p automatically like Meet/WhatsApp',
+                    },
+                    {
+                      id: 'saver' as const,
+                      title: 'Data Saver (180p/360p)',
+                      desc: 'Keeps video light on slow 4G/distance links',
+                    },
+                    {
+                      id: 'audio_only' as const,
+                      title: 'Audio Only (Max Voice Clarity)',
+                      desc: 'Pauses video so voice stays crystal clear on very weak net',
+                    },
+                  ]
+                ).map((item) => {
+                  const selected = activeBandwidthMode === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      data-control={`bandwidth-mode-${item.id}`}
+                      onClick={() => handleSelectBandwidthMode(item.id)}
+                      className={`w-full flex items-start justify-between gap-2 px-3 py-2.5 rounded-xl text-left transition-colors ${
+                        selected ? 'bg-[#2F6F68]/25 border border-[#5FA399]/40' : 'hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white">{item.title}</p>
+                        <p className="text-[11px] text-slate-400 leading-snug mt-0.5">{item.desc}</p>
+                      </div>
+                      {selected && <Check className="w-4 h-4 text-[#5FA399] shrink-0 mt-0.5" aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         )}
 
         {/* Screen Share Start / Stop (Desktop & Tablet only; phone uses More menu) */}
@@ -445,7 +526,7 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
                 </button>
               )}
 
-              {onToggleLowBandwidth && (
+              {(onSetBandwidthMode || onToggleLowBandwidth) && (
                 <button
                   type="button"
                   role="menuitem"
@@ -453,15 +534,31 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
                   disabled={!isLiveKitConnected}
                   onClick={() => {
                     setIsMoreMenuOpen(false);
-                    onToggleLowBandwidth();
+                    if (onSetBandwidthMode) {
+                      const nextMode: BandwidthPreferenceMode =
+                        activeBandwidthMode === 'auto'
+                          ? 'saver'
+                          : activeBandwidthMode === 'saver'
+                            ? 'audio_only'
+                            : 'auto';
+                      onSetBandwidthMode(nextMode);
+                    } else {
+                      onToggleLowBandwidth?.();
+                    }
                   }}
                   className="w-full flex items-center justify-between px-3 py-2.5 min-h-[44px] rounded-xl text-xs font-medium hover:bg-white/10 transition-colors disabled:opacity-50 text-left"
                 >
                   <span className="flex items-center gap-2">
                     <Gauge className="w-4 h-4 text-[#5FA399]" />
-                    <span>{isLowBandwidthMode ? 'Data Saver: On' : 'Data Saver (Smooth Audio)'}</span>
+                    <span>
+                      {activeBandwidthMode === 'audio_only'
+                        ? 'Quality: Audio Only (Switch Auto)'
+                        : activeBandwidthMode === 'saver'
+                          ? 'Quality: Data Saver (Tap Audio Only)'
+                          : 'Quality: Auto (Tap Data Saver)'}
+                    </span>
                   </span>
-                  {isLowBandwidthMode && <span className="w-2 h-2 rounded-full bg-[#2F6F68]" />}
+                  {activeBandwidthMode !== 'auto' && <span className="w-2 h-2 rounded-full bg-[#2F6F68]" />}
                 </button>
               )}
 

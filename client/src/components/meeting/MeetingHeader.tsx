@@ -14,7 +14,12 @@ import {
 } from 'lucide-react';
 import { BrandMark } from '@/components/ui/BrandMark';
 import { buildMeetingJoinUrl } from '@/lib/meetingLink';
-import type { LiveKitNetworkQuality, MeetingSummary } from '@/types/meeting';
+import type {
+  BandwidthPreferenceMode,
+  LiveKitNetworkQuality,
+  MediaQualityTier,
+  MeetingSummary,
+} from '@/types/meeting';
 
 interface MeetingHeaderProps {
   meeting: MeetingSummary;
@@ -24,7 +29,11 @@ interface MeetingHeaderProps {
   isReconnecting: boolean;
   liveKitStatus?: string;
   connectionQuality?: LiveKitNetworkQuality;
+  currentVideoTier?: MediaQualityTier;
+  bandwidthMode?: BandwidthPreferenceMode;
   lowBandwidthMode?: boolean;
+  networkRttMs?: number | null;
+  packetLossPct?: number | null;
   onToggleMobileSidebar: (tab: 'participants' | 'waiting') => void;
 }
 
@@ -36,7 +45,11 @@ export const MeetingHeader: React.FC<MeetingHeaderProps> = ({
   isReconnecting,
   liveKitStatus,
   connectionQuality = 'unknown',
+  currentVideoTier = 'hd',
+  bandwidthMode = 'auto',
   lowBandwidthMode = false,
+  networkRttMs = null,
+  packetLossPct = null,
   onToggleMobileSidebar,
 }) => {
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
@@ -94,9 +107,10 @@ export const MeetingHeader: React.FC<MeetingHeaderProps> = ({
                 <span
                   role="status"
                   data-network-quality={connectionQuality}
-                  title={`Network quality: ${connectionQuality}`}
+                  data-video-tier={currentVideoTier}
+                  title={`Network: ${connectionQuality} • Tier: ${currentVideoTier}${networkRttMs !== null ? ` • Ping ${networkRttMs}ms` : ''}${packetLossPct !== null ? ` • Loss ${packetLossPct}%` : ''}`}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                    connectionQuality === 'poor' || connectionQuality === 'lost'
+                    connectionQuality === 'poor' || connectionQuality === 'lost' || currentVideoTier === 'audio_only'
                       ? 'bg-amber-500/20 text-amber-200 border-amber-400/35'
                       : 'hidden sm:inline-flex bg-[#2F6F68]/20 text-[#5FA399] border-[#5FA399]/30'
                   }`}
@@ -107,24 +121,30 @@ export const MeetingHeader: React.FC<MeetingHeaderProps> = ({
                     <Wifi className="w-3 h-3" aria-hidden="true" />
                   )}
                   <span className="hidden sm:inline">
-                    {connectionQuality === 'lost'
-                      ? 'Signal Lost'
-                      : connectionQuality === 'poor'
-                        ? 'Weak Signal'
-                        : connectionQuality === 'excellent'
-                          ? 'HD Signal'
-                          : 'Good Signal'}
+                    {currentVideoTier === 'audio_only'
+                      ? 'Audio Priority'
+                      : currentVideoTier === 'low'
+                        ? 'Auto 360p/180p'
+                        : currentVideoTier === 'balanced'
+                          ? 'Auto 540p'
+                          : 'Auto HD 720p'}
                   </span>
                 </span>
               )}
-              {lowBandwidthMode && (
+              {(lowBandwidthMode || bandwidthMode !== 'auto') && (
                 <span
                   data-data-saver-badge="true"
-                  title="Data Saver active: video quality stepped down to keep audio clear"
+                  title="Low-bandwidth protection active to keep speech crystal clear"
                   className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#2F6F68]/25 text-[#5FA399] border border-[#5FA399]/35"
                 >
                   <Gauge className="w-3 h-3" aria-hidden="true" />
-                  <span>Data Saver</span>
+                  <span>
+                    {bandwidthMode === 'audio_only'
+                      ? 'Audio Only'
+                      : bandwidthMode === 'saver'
+                        ? 'Data Saver'
+                        : 'Adaptive Saver'}
+                  </span>
                 </span>
               )}
             </div>

@@ -6,6 +6,7 @@ import {
   createInitialLiveKitMediaSnapshot,
 } from '@/services/livekitClient';
 import type {
+  BandwidthPreferenceMode,
   LiveKitConnectionSnapshot,
   LiveKitMediaSnapshot,
   PreJoinMediaChoice,
@@ -227,6 +228,12 @@ export function useLiveKitConnection({
     return controller.setLowBandwidthMode(!current);
   }, []);
 
+  const setBandwidthMode = useCallback((mode: BandwidthPreferenceMode) => {
+    const controller = controllerRef.current;
+    if (!controller) return 'balanced';
+    return controller.setBandwidthMode(mode);
+  }, []);
+
   return {
     livekit: snapshot,
     media,
@@ -238,6 +245,7 @@ export function useLiveKitConnection({
     enableAudioPlayback,
     clearMediaFeedback,
     toggleLowBandwidthMode,
+    setBandwidthMode,
     reconnectLiveKit: reconnect,
     disconnectLiveKit: disconnect,
   };

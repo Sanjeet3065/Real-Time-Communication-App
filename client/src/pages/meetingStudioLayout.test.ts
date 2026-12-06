@@ -75,21 +75,26 @@ describe('Task 8 Live Meeting Studio', () => {
     assert.ok(!src.includes('py-0.2'), 'No py-0.2');
   });
 
-  it('MeetingToolbar keeps [data-control="toggle-files"] in DOM and surfaces Data Saver controls', () => {
+  it('MeetingToolbar keeps [data-control="toggle-files"] in DOM and surfaces Data Saver / Audio Only controls', () => {
     const src = readFileSync(join(root, 'src/components/meeting/MeetingToolbar.tsx'), 'utf8');
     assert.ok(src.includes('toggle-files'), 'Should have toggle-files control');
     assert.ok(src.includes('toggle-data-saver'), 'Should have desktop toggle-data-saver control');
+    assert.ok(
+      src.includes('bandwidth-mode-') && src.includes("'audio_only'"),
+      'Should support Audio Only mode selection'
+    );
     assert.ok(src.includes('mobile-data-saver'), 'Should have mobile-data-saver menu item');
   });
 
   // ── MeetingHeader source contracts ────────────────────────────────────────
-  it('MeetingHeader imports BrandMark, data-livekit-status, and data-network-quality', () => {
+  it('MeetingHeader imports BrandMark, data-livekit-status, data-network-quality, and data-video-tier', () => {
     const src = readFileSync(join(root, 'src/components/meeting/MeetingHeader.tsx'), 'utf8');
     assert.ok(
       src.includes('BrandMark') || src.includes('data-livekit-status'),
       'Should have BrandMark or data-livekit-status'
     );
     assert.ok(src.includes('data-network-quality'), 'Should expose network quality pill');
+    assert.ok(src.includes('data-video-tier'), 'Should expose active video resolution tier');
   });
 
   // ── Broken Tailwind fixes ─────────────────────────────────────────────────

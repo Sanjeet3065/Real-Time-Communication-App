@@ -138,6 +138,10 @@ export type LiveKitConnectionStatus =
 
 export type LiveKitNetworkQuality = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
 
+export type MediaQualityTier = 'hd' | 'balanced' | 'low' | 'audio_only';
+
+export type BandwidthPreferenceMode = 'auto' | 'saver' | 'audio_only';
+
 export interface LiveKitConnectionSnapshot {
   status: LiveKitConnectionStatus;
   roomName: string | null;
@@ -149,8 +153,12 @@ export interface LiveKitConnectionSnapshot {
   errorMessage: string | null;
   attemptId: number;
   connectionQuality: LiveKitNetworkQuality;
+  bandwidthMode: BandwidthPreferenceMode;
+  currentVideoTier: MediaQualityTier;
   lowBandwidthMode: boolean;
   autoLowBandwidthActive: boolean;
+  networkRttMs: number | null;
+  packetLossPct: number | null;
 }
 
 // ============================================================================

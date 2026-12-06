@@ -150,7 +150,13 @@ const ParticipantVideoTileInner: React.FC<ParticipantVideoTileProps> = ({
           )}
           <div className="mt-2.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#111316]/70 border border-white/10 text-[11px] text-slate-300">
             <VideoOff className="w-3 h-3 text-slate-400" aria-hidden="true" />
-            <span>{isConnectedToSfu ? 'Camera off' : 'Joining media...'}</span>
+            <span>
+              {!isLocal && isVideoPausedByNetwork
+                ? 'Audio active (low bandwidth)'
+                : isConnectedToSfu
+                  ? 'Camera off'
+                  : 'Joining media...'}
+            </span>
           </div>
         </div>
       )}
