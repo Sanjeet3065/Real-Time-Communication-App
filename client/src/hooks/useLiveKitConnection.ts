@@ -220,6 +220,13 @@ export function useLiveKitConnection({
     controllerRef.current?.clearMediaFeedback();
   }, []);
 
+  const toggleLowBandwidthMode = useCallback(() => {
+    const controller = controllerRef.current;
+    if (!controller) return false;
+    const current = controller.getSnapshot().lowBandwidthMode;
+    return controller.setLowBandwidthMode(!current);
+  }, []);
+
   return {
     livekit: snapshot,
     media,
@@ -230,6 +237,7 @@ export function useLiveKitConnection({
     handleActiveDeviceDisconnected,
     enableAudioPlayback,
     clearMediaFeedback,
+    toggleLowBandwidthMode,
     reconnectLiveKit: reconnect,
     disconnectLiveKit: disconnect,
   };

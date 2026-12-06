@@ -4,6 +4,7 @@ import { ParticipantVideoTile } from './ParticipantVideoTile';
 import { ScreenShareView } from './ScreenShareView';
 import { computeVideoGridLayout } from '@/utils/mediaDevices';
 import type {
+  LiveKitNetworkQuality,
   MeetingParticipantInfo,
   ParticipantMediaState,
   ParticipantRole,
@@ -33,6 +34,8 @@ interface MergedTileRecord {
   isMicEnabled: boolean;
   isCameraEnabled: boolean;
   isSpeaking: boolean;
+  connectionQuality?: LiveKitNetworkQuality;
+  isVideoPausedByNetwork?: boolean;
   videoTrack: ParticipantMediaState['videoTrack'];
 }
 
@@ -73,6 +76,8 @@ export const VideoConferenceGrid: React.FC<VideoConferenceGridProps> = ({
         isMicEnabled: lk ? lk.isMicEnabled : false,
         isCameraEnabled: lk ? lk.isCameraEnabled : false,
         isSpeaking: lk ? lk.isSpeaking : false,
+        connectionQuality: lk?.connectionQuality,
+        isVideoPausedByNetwork: lk?.isVideoPausedByNetwork,
         videoTrack: lk ? lk.videoTrack : null,
       };
     });
@@ -189,6 +194,8 @@ export const VideoConferenceGrid: React.FC<VideoConferenceGridProps> = ({
                   isMicEnabled={tile.isMicEnabled}
                   isCameraEnabled={tile.isCameraEnabled}
                   isSpeaking={tile.isSpeaking}
+                  connectionQuality={tile.connectionQuality}
+                  isVideoPausedByNetwork={tile.isVideoPausedByNetwork}
                   videoTrack={tile.videoTrack}
                   aspectClassName="aspect-video"
                 />
@@ -211,6 +218,8 @@ export const VideoConferenceGrid: React.FC<VideoConferenceGridProps> = ({
                 isMicEnabled={tile.isMicEnabled}
                 isCameraEnabled={tile.isCameraEnabled}
                 isSpeaking={tile.isSpeaking}
+                connectionQuality={tile.connectionQuality}
+                isVideoPausedByNetwork={tile.isVideoPausedByNetwork}
                 videoTrack={tile.videoTrack}
                 aspectClassName={layout.tileAspectClassName}
               />

@@ -136,6 +136,8 @@ export type LiveKitConnectionStatus =
   | 'unauthorized'
   | 'meeting_ended';
 
+export type LiveKitNetworkQuality = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
+
 export interface LiveKitConnectionSnapshot {
   status: LiveKitConnectionStatus;
   roomName: string | null;
@@ -146,6 +148,9 @@ export interface LiveKitConnectionSnapshot {
   errorCode: string | null;
   errorMessage: string | null;
   attemptId: number;
+  connectionQuality: LiveKitNetworkQuality;
+  lowBandwidthMode: boolean;
+  autoLowBandwidthActive: boolean;
 }
 
 // ============================================================================
@@ -202,6 +207,8 @@ export interface ParticipantMediaState {
   isScreenSharing: boolean;
   hasAudioTrack: boolean;
   hasVideoTrack: boolean;
+  connectionQuality?: LiveKitNetworkQuality;
+  isVideoPausedByNetwork?: boolean;
   videoTrack: AttachableMediaTrack | null;
   audioTrack: AttachableMediaTrack | null;
   screenShareTrack: AttachableMediaTrack | null;

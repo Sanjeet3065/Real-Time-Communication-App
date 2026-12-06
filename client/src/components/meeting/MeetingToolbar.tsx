@@ -20,6 +20,7 @@ import {
   FolderDown,
   PenTool,
   MoreHorizontal,
+  Gauge,
 } from 'lucide-react';
 import { ReactionPicker } from './ReactionPicker';
 import type { AllowedReaction } from '@/types/chat';
@@ -40,6 +41,8 @@ interface MeetingToolbarProps {
   isHost: boolean;
   participantCount: number;
   waitingCount: number;
+  isLowBandwidthMode?: boolean;
+  onToggleLowBandwidth?: () => void;
   // Phase 12 Chat & Reactions
   isChatOpen: boolean;
   unreadChatCount: number;
@@ -87,6 +90,8 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
   isHost,
   participantCount,
   waitingCount,
+  isLowBandwidthMode = false,
+  onToggleLowBandwidth,
   isChatOpen,
   unreadChatCount,
   isReactionsOpen,
@@ -225,6 +230,35 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
           )}
           <span className="hidden lg:inline">Devices</span>
         </button>
+
+        {/* Data Saver / Audio-First Toggle (Desktop & Tablet directly; Phone via More menu) */}
+        {onToggleLowBandwidth && (
+          <button
+            type="button"
+            data-control="toggle-data-saver"
+            aria-pressed={isLowBandwidthMode}
+            aria-label={
+              isLowBandwidthMode
+                ? 'Disable Data Saver (restore standard video)'
+                : 'Enable Data Saver (prioritize clear audio on long-distance links)'
+            }
+            title={
+              isLowBandwidthMode
+                ? 'Data Saver On — click to restore standard video quality'
+                : 'Data Saver — lower video bitrate to keep audio & video smooth over slow or long-distance networks'
+            }
+            disabled={!isLiveKitConnected}
+            onClick={onToggleLowBandwidth}
+            className={`hidden sm:inline-flex items-center justify-center gap-1.5 px-2.5 lg:px-3 py-1.5 min-w-[40px] min-h-[40px] rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-[#5FA399] disabled:opacity-50 disabled:cursor-not-allowed ${
+              isLowBandwidthMode
+                ? 'bg-[#2F6F68] border-[#5FA399]/40 text-white hover:bg-[#255A54]'
+                : 'bg-[#1C1F24] border-white/10 text-white hover:bg-[#2B3038]'
+            }`}
+          >
+            <Gauge className="w-4 h-4 text-[#5FA399]" aria-hidden="true" />
+            <span className="hidden xl:inline">{isLowBandwidthMode ? 'Saver On' : 'Data Saver'}</span>
+          </button>
+        )}
 
         {/* Screen Share Start / Stop (Desktop & Tablet only; phone uses More menu) */}
         <button
@@ -408,6 +442,26 @@ export const MeetingToolbar: React.FC<MeetingToolbarProps> = ({
                       {filesCount}
                     </span>
                   )}
+                </button>
+              )}
+
+              {onToggleLowBandwidth && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-control="mobile-data-saver"
+                  disabled={!isLiveKitConnected}
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    onToggleLowBandwidth();
+                  }}
+                  className="w-full flex items-center justify-between px-3 py-2.5 min-h-[44px] rounded-xl text-xs font-medium hover:bg-white/10 transition-colors disabled:opacity-50 text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <Gauge className="w-4 h-4 text-[#5FA399]" />
+                    <span>{isLowBandwidthMode ? 'Data Saver: On' : 'Data Saver (Smooth Audio)'}</span>
+                  </span>
+                  {isLowBandwidthMode && <span className="w-2 h-2 rounded-full bg-[#2F6F68]" />}
                 </button>
               )}
 

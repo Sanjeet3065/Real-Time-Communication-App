@@ -6,8 +6,9 @@ import {
   Crown,
   ShieldCheck,
   Volume2,
+  WifiLow,
 } from 'lucide-react';
-import type { AttachableMediaTrack, ParticipantRole } from '@/types/meeting';
+import type { AttachableMediaTrack, LiveKitNetworkQuality, ParticipantRole } from '@/types/meeting';
 import { getInitialsFromName as getInitials } from '@/lib/utils';
 import { attachMaintainVideoPlayback } from '@/utils/videoPlayback';
 
@@ -21,6 +22,8 @@ export interface ParticipantVideoTileProps {
   isMicEnabled: boolean;
   isCameraEnabled: boolean;
   isSpeaking: boolean;
+  connectionQuality?: LiveKitNetworkQuality;
+  isVideoPausedByNetwork?: boolean;
   videoTrack: AttachableMediaTrack | null;
   aspectClassName: string;
   compact?: boolean;
@@ -49,6 +52,8 @@ const ParticipantVideoTileInner: React.FC<ParticipantVideoTileProps> = ({
   isMicEnabled,
   isCameraEnabled,
   isSpeaking,
+  connectionQuality,
+  isVideoPausedByNetwork = false,
   videoTrack,
   aspectClassName,
 }) => {
@@ -150,9 +155,30 @@ const ParticipantVideoTileInner: React.FC<ParticipantVideoTileProps> = ({
         </div>
       )}
 
-      {/* Top Overlay: Active Speaker Indicator + Role */}
+      {/* Top Overlay: Active Speaker Indicator + Role + Network Notice */}
       <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between gap-2 pointer-events-none">
-        <div className="flex items-center gap-1.5 min-w-0">{roleBadge}</div>
+        <div className="flex items-center gap-1.5 min-w-0">
+          {roleBadge}
+          {!isLocal && isVideoPausedByNetwork && showLiveVideo && (
+            <span
+              role="status"
+              data-video-paused-network="true"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/35 text-amber-100 text-[10px] font-semibold"
+            >
+              <WifiLow className="w-3 h-3" aria-hidden="true" />
+              <span>Saving audio</span>
+            </span>
+          )}
+          {(connectionQuality === 'poor' || connectionQuality === 'lost') && !isVideoPausedByNetwork && (
+            <span
+              title="Weak network connection"
+              aria-label="Weak network connection"
+              className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-500/20 border border-amber-400/35 text-amber-200"
+            >
+              <WifiLow className="w-3 h-3" aria-hidden="true" />
+            </span>
+          )}
+        </div>
 
         {isSpeaking && (
           <span

@@ -343,6 +343,7 @@ export const MeetingRoomPage: React.FC = () => {
     handleActiveDeviceDisconnected,
     enableAudioPlayback,
     clearMediaFeedback,
+    toggleLowBandwidthMode,
     reconnectLiveKit,
     disconnectLiveKit,
   } = useLiveKitConnection({
@@ -1046,6 +1047,9 @@ export const MeetingRoomPage: React.FC = () => {
         waitingCount={waitingList.length}
         canManageWaitingRoom={canManageWaitingRoom}
         isReconnecting={isReconnecting}
+        liveKitStatus={livekit.status}
+        connectionQuality={livekit.connectionQuality}
+        lowBandwidthMode={livekit.lowBandwidthMode}
         onToggleMobileSidebar={(tab) => {
           setActiveSideTab(tab);
           if (!isDesktopLayout) {
@@ -1247,6 +1251,8 @@ export const MeetingRoomPage: React.FC = () => {
         isHost={isHost}
         participantCount={participants.length}
         waitingCount={waitingList.length}
+        isLowBandwidthMode={livekit.lowBandwidthMode}
+        onToggleLowBandwidth={() => void toggleLowBandwidthMode()}
         isChatOpen={
           activeSideTab === 'chat' &&
           (isMobileDrawerOpen || isDesktopLayout)

@@ -1,12 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ConnectionState, DisconnectReason, RoomEvent } from 'livekit-client';
+import { ConnectionQuality, ConnectionState, DisconnectReason, RoomEvent, Track, VideoQuality } from 'livekit-client';
 import {
+  applyAdaptiveReceiverHint,
   applyLowLatencyReceiverHint,
   LiveKitRoomController,
   type LiveKitEventListener,
   type LiveKitRoomLike,
 } from './livekitClient.ts';
+import { getAdaptiveMediaPublishProfile } from '../utils/mediaDevices.ts';
 import { ApiError } from './authApi.ts';
 import type { LiveKitConnectionSnapshot, LiveKitTokenResponse } from '../types/meeting.ts';
 
@@ -339,40 +341,54 @@ describe('Phase 09 Frontend LiveKitRoomController Lifecycle & Resilience Suite',
     assert.strictEqual(c2.getSnapshot().errorCode, 'LIVEKIT_MEETING_ENDED');
   });
 
-  it('8. Applies low-latency receiver hints on subscribed audio/camera tracks and skips screen_share', () => {
+  it('8. Leaves WebRTC NetEq/jitter buffer adaptive by default on WAN tracks while still honoring explicit delay profiles and skipping screen_share', () => {
     const audioDelays: number[] = [];
-    const audioReceiver = { jitterBufferTarget: null as number | null };
+    const audioReceiver = {
+      playoutDelayHint: 0.04 as number | undefined,
+      jitterBufferTarget: 40 as number | null,
+    };
     applyLowLatencyReceiverHint(
       {
         kind: 'audio',
         setPlayoutDelay: (d: number) => audioDelays.push(d),
-        receiver: audioReceiver,
+        receiver: audioReceiver as unknown as RTCRtpReceiver & {
+          playoutDelayHint?: number;
+          jitterBufferTarget?: number | null;
+        },
       },
       'microphone'
     );
-    assert.deepStrictEqual(audioDelays, [0.04]);
-    assert.strictEqual(audioReceiver.jitterBufferTarget, 40);
+    assert.deepStrictEqual(audioDelays, []);
+    assert.strictEqual(audioReceiver.playoutDelayHint, undefined);
+    assert.strictEqual(audioReceiver.jitterBufferTarget, null);
 
     const camDelays: number[] = [];
+    const customProfile = {
+      ...getAdaptiveMediaPublishProfile({ constrained: false }),
+      audioPlayoutDelaySec: 0.04,
+      videoPlayoutDelaySec: 0.08,
+    };
     const camReceiver = { jitterBufferTarget: null as number | null };
-    applyLowLatencyReceiverHint(
+    applyAdaptiveReceiverHint(
       {
         kind: 'video',
         setPlayoutDelay: (d: number) => camDelays.push(d),
-        receiver: camReceiver,
+        receiver: camReceiver as unknown as RTCRtpReceiver & { jitterBufferTarget?: number | null },
       },
-      'camera'
+      'camera',
+      customProfile
     );
     assert.deepStrictEqual(camDelays, [0.08]);
     assert.strictEqual(camReceiver.jitterBufferTarget, 80);
 
     const screenDelays: number[] = [];
-    applyLowLatencyReceiverHint(
+    applyAdaptiveReceiverHint(
       {
         kind: 'video',
         setPlayoutDelay: (d: number) => screenDelays.push(d),
       },
-      'screen_share'
+      'screen_share',
+      customProfile
     );
     assert.deepStrictEqual(screenDelays, []);
   });
@@ -424,6 +440,88 @@ describe('Phase 09 Frontend LiveKitRoomController Lifecycle & Resilience Suite',
     resolveCam();
     await connectPromise;
     assert.strictEqual(events.includes('mic_done') && events.includes('cam_done'), true);
+    await controller.dispose();
+  });
+
+  it('10. Auto-adapts remote video quality on ConnectionQualityChanged(poor), surfaces TrackStreamStateChanged(paused), and honors manual Data Saver toggle', async () => {
+    const camQualities: VideoQuality[] = [];
+    const screenQualities: VideoQuality[] = [];
+
+    const remoteCamPub = {
+      trackSid: 'TR_CAM_1',
+      source: Track.Source.Camera,
+      kind: 'video',
+      isMuted: false,
+      isSubscribed: true,
+      streamState: Track.StreamState.Active,
+      track: { sid: 'TR_CAM_1', kind: 'video', attach: () => ({} as HTMLMediaElement), detach: () => ({} as HTMLMediaElement) },
+      setVideoQuality: (q: VideoQuality) => camQualities.push(q),
+    };
+    const remoteScreenPub = {
+      trackSid: 'TR_SCREEN_1',
+      source: Track.Source.ScreenShare,
+      kind: 'video',
+      isMuted: false,
+      isSubscribed: true,
+      track: { sid: 'TR_SCREEN_1', kind: 'video', attach: () => ({} as HTMLMediaElement), detach: () => ({} as HTMLMediaElement) },
+      setVideoQuality: (q: VideoQuality) => screenQualities.push(q),
+    };
+    const remotePubs = new Map([
+      ['cam', remoteCamPub],
+      ['screen', remoteScreenPub],
+    ]);
+
+    const room = new ControllableRoom();
+    (room as unknown as LiveKitRoomLike).localParticipant = {
+      identity: VALID_BUNDLE.participantIdentity,
+    };
+    room.remoteParticipants.set('usr_remote_1', {
+      identity: 'usr_remote_1',
+      name: 'Remote Peer',
+      trackPublications: remotePubs,
+    });
+
+    const controller = new LiveKitRoomController({
+      meetingCode: 'cly-abc-123',
+      fetchToken: async () => VALID_BUNDLE,
+      createRoom: () => room,
+      speakerHoldMs: 0,
+    });
+
+    await controller.connect();
+    assert.strictEqual(controller.getSnapshot().lowBandwidthMode, false);
+
+    // Local network degrades -> automatically steps subscribed camera down to LOW and screen share to MEDIUM
+    room.emit(RoomEvent.ConnectionQualityChanged, ConnectionQuality.Poor, {
+      identity: VALID_BUNDLE.participantIdentity,
+    });
+    assert.strictEqual(controller.getSnapshot().connectionQuality, 'poor');
+    assert.strictEqual(controller.getSnapshot().autoLowBandwidthActive, true);
+    assert.strictEqual(controller.getSnapshot().lowBandwidthMode, true);
+    assert.deepStrictEqual(camQualities, [VideoQuality.LOW]);
+    assert.deepStrictEqual(screenQualities, [VideoQuality.MEDIUM]);
+
+    // SFU temporarily pauses remote camera video to protect audio
+    remoteCamPub.streamState = Track.StreamState.Paused;
+    room.emit(RoomEvent.TrackStreamStateChanged, remoteCamPub, Track.StreamState.Paused, {
+      identity: 'usr_remote_1',
+    });
+    let remoteMedia = controller.getMediaSnapshot().participants.find((p) => p.identity === 'usr_remote_1');
+    assert.strictEqual(remoteMedia?.isVideoPausedByNetwork, true);
+
+    remoteCamPub.streamState = Track.StreamState.Active;
+    room.emit(RoomEvent.TrackStreamStateChanged, remoteCamPub, Track.StreamState.Active, {
+      identity: 'usr_remote_1',
+    });
+    remoteMedia = controller.getMediaSnapshot().participants.find((p) => p.identity === 'usr_remote_1');
+    assert.strictEqual(remoteMedia?.isVideoPausedByNetwork, undefined);
+
+    // Manual override restores HIGH quality cleanly
+    controller.setLowBandwidthMode(false);
+    assert.strictEqual(controller.getSnapshot().lowBandwidthMode, false);
+    assert.strictEqual(camQualities[camQualities.length - 1], VideoQuality.HIGH);
+    assert.strictEqual(screenQualities[screenQualities.length - 1], VideoQuality.HIGH);
+
     await controller.dispose();
   });
 });

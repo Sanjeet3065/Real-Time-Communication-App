@@ -75,18 +75,21 @@ describe('Task 8 Live Meeting Studio', () => {
     assert.ok(!src.includes('py-0.2'), 'No py-0.2');
   });
 
-  it('MeetingToolbar keeps [data-control="toggle-files"] in DOM (at least hidden md:inline-flex)', () => {
+  it('MeetingToolbar keeps [data-control="toggle-files"] in DOM and surfaces Data Saver controls', () => {
     const src = readFileSync(join(root, 'src/components/meeting/MeetingToolbar.tsx'), 'utf8');
     assert.ok(src.includes('toggle-files'), 'Should have toggle-files control');
+    assert.ok(src.includes('toggle-data-saver'), 'Should have desktop toggle-data-saver control');
+    assert.ok(src.includes('mobile-data-saver'), 'Should have mobile-data-saver menu item');
   });
 
   // ── MeetingHeader source contracts ────────────────────────────────────────
-  it('MeetingHeader imports BrandMark or uses data-livekit-status', () => {
+  it('MeetingHeader imports BrandMark, data-livekit-status, and data-network-quality', () => {
     const src = readFileSync(join(root, 'src/components/meeting/MeetingHeader.tsx'), 'utf8');
     assert.ok(
       src.includes('BrandMark') || src.includes('data-livekit-status'),
       'Should have BrandMark or data-livekit-status'
     );
+    assert.ok(src.includes('data-network-quality'), 'Should expose network quality pill');
   });
 
   // ── Broken Tailwind fixes ─────────────────────────────────────────────────

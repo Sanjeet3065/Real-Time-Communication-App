@@ -283,10 +283,35 @@ export function computeVideoGridLayout(participantCount: number): VideoGridLayou
   };
 }
 
+export interface NetworkConnectionLike {
+  effectiveType?: string;
+  downlink?: number;
+  rtt?: number;
+  saveData?: boolean;
+}
+
+export type SimulcastLayerPresetKey = 'h90' | 'h180' | 'h216' | 'h360';
+
+export interface AdaptiveMediaProfileOptions {
+  userAgent?: string;
+  constrained?: boolean;
+  connection?: NetworkConnectionLike | null;
+}
+
 export interface AdaptiveMediaPublishProfile {
   isMobile: boolean;
-  adaptiveStream: boolean;
+  isConstrainedNetwork: boolean;
+  adaptiveStream:
+    | boolean
+    | {
+        pixelDensity?: number | 'screen';
+        pauseVideoInBackground?: boolean;
+      };
   subscriberAllowPause: boolean;
+  cameraResolution: {
+    width: number;
+    height: number;
+  };
   cameraFrameRate: {
     ideal: number;
     max: number;
@@ -296,6 +321,7 @@ export interface AdaptiveMediaPublishProfile {
     maxFramerate: number;
     priority: RTCPriorityType;
   };
+  videoSimulcastLayerNames: [SimulcastLayerPresetKey, SimulcastLayerPresetKey];
   screenShareEncoding: {
     maxBitrate: number;
     maxFramerate: number;
@@ -308,9 +334,11 @@ export interface AdaptiveMediaPublishProfile {
   red: true;
   stopMicTrackOnMute: false;
   audioPriority: RTCPriorityType;
-  audioCaptureLatencySec: number;
-  audioPlayoutDelaySec: number;
-  videoPlayoutDelaySec: number;
+  voiceIsolation: boolean;
+  /** null leaves native WebRTC NetEq/VCM adaptive jitter buffer enabled without clamping. */
+  audioPlayoutDelaySec: number | null;
+  /** null leaves native WebRTC adaptive video jitter buffer enabled for WAN resilience. */
+  videoPlayoutDelaySec: number | null;
 }
 
 export function isMobileClient(userAgent?: string): boolean {
@@ -319,49 +347,122 @@ export function isMobileClient(userAgent?: string): boolean {
 }
 
 /**
- * Selects natural capture resolution based on client form factor so mobile
- * front cameras preserve head-to-shoulders framing instead of cropping to 16:9.
+ * Reads Navigator Network Information hints (Save-Data, cellular generation,
+ * high RTT, or low downlink) to identify constrained long-distance links.
  */
-export function getPreferredCameraResolution(userAgent?: string): {
+export function detectConstrainedNetwork(connection?: NetworkConnectionLike | null): boolean {
+  const navConn =
+    connection !== undefined
+      ? connection
+      : typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { connection?: NetworkConnectionLike }).connection ?? null
+        : null;
+
+  if (!navConn || typeof navConn !== 'object') return false;
+  if (navConn.saveData === true) return true;
+
+  const effectiveType = typeof navConn.effectiveType === 'string'
+    ? navConn.effectiveType.toLowerCase()
+    : '';
+  if (effectiveType === 'slow-2g' || effectiveType === '2g' || effectiveType === '3g') {
+    return true;
+  }
+
+  if (typeof navConn.downlink === 'number' && navConn.downlink > 0 && navConn.downlink < 2.0) {
+    return true;
+  }
+
+  if (typeof navConn.rtt === 'number' && navConn.rtt > 250) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Selects balanced capture resolution tailored for long-distance WAN reliability:
+ * - Standard desktop uses crisp 960x540 (qHD) instead of heavy 720p to prevent uplink stalls
+ * - Constrained / Data-Saver links step cleanly down to 360p (desktop) or 360x480 (mobile)
+ */
+export function getPreferredCameraResolution(
+  userAgent?: string,
+  constrained = false
+): {
   width: number;
   height: number;
 } {
-  return isMobileClient(userAgent) ? { width: 540, height: 720 } : { width: 1280, height: 720 };
+  if (isMobileClient(userAgent)) {
+    return constrained ? { width: 360, height: 480 } : { width: 480, height: 640 };
+  }
+  return constrained ? { width: 640, height: 360 } : { width: 960, height: 540 };
 }
 
 /**
- * Caps camera capture frame rate so weak mobile/laptop hardware avoids thermal
- * throttling and leaves encoding headroom on long-distance uplinks.
+ * Bounds capture frame rate for smooth motion and encoder headroom on long-distance uplinks.
  */
-export function getPreferredCameraFrameRate(userAgent?: string): {
+export function getPreferredCameraFrameRate(
+  userAgent?: string,
+  constrained = false
+): {
   ideal: number;
   max: number;
 } {
-  return isMobileClient(userAgent) ? { ideal: 24, max: 24 } : { ideal: 24, max: 30 };
+  if (constrained) {
+    return isMobileClient(userAgent) ? { ideal: 15, max: 18 } : { ideal: 15, max: 20 };
+  }
+  return isMobileClient(userAgent) ? { ideal: 20, max: 24 } : { ideal: 24, max: 24 };
 }
 
 /**
- * Computes conservative long-distance WebRTC publishing defaults:
- * - Maintains smooth motion (`maintain-framerate`) instead of freezing video under packet loss
- * - Bounds primary bitrate + enables speech DTX/RED to survive long-distance cellular jitter
+ * Computes long-distance WAN-resilient LiveKit/WebRTC publishing & subscription defaults:
+ * - Enables LiveKit AdaptiveStream (pixelDensity=1, background pause) + SFU congestion pausing
+ *   so voice (`high` priority Opus + DTX/RED) stays clear instead of choking behind queued video
+ * - Leaves receiver jitter buffers adaptive (`null`) so Chromium/Safari NetEq absorbs 400km+ WAN
+ *   jitter smoothly without packet drops or audio chops
+ * - Provides a seamless 3-tier simulcast ladder (`h180`/`h360`/`540p` desktop, `h90`/`h180`/`480p` mobile)
  */
-export function getAdaptiveMediaPublishProfile(userAgent?: string): AdaptiveMediaPublishProfile {
-  const mobile = isMobileClient(userAgent);
+export function getAdaptiveMediaPublishProfile(
+  userAgentOrOptions?: string | AdaptiveMediaProfileOptions
+): AdaptiveMediaPublishProfile {
+  const opts: AdaptiveMediaProfileOptions =
+    typeof userAgentOrOptions === 'string'
+      ? { userAgent: userAgentOrOptions }
+      : (userAgentOrOptions ?? {});
+  const mobile = isMobileClient(opts.userAgent);
+  const constrained = opts.constrained ?? detectConstrainedNetwork(opts.connection);
+  const cameraResolution = getPreferredCameraResolution(opts.userAgent, constrained);
+  const cameraFrameRate = getPreferredCameraFrameRate(opts.userAgent, constrained);
+
   return {
     isMobile: mobile,
-    // Disable client-side IntersectionObserver track pausing and SFU congestion pausing so
-    // video keeps playing smoothly via lower simulcast tiers (h90/h216/h360) instead of freezing
-    adaptiveStream: false,
-    subscriberAllowPause: false,
-    cameraFrameRate: getPreferredCameraFrameRate(userAgent),
-    videoEncoding: mobile
-      ? { maxBitrate: 550_000, maxFramerate: 24, priority: 'medium' }
-      : { maxBitrate: 850_000, maxFramerate: 24, priority: 'medium' },
-    screenShareEncoding: {
-      maxBitrate: 1_200_000,
-      maxFramerate: 15,
-      priority: 'low',
+    isConstrainedNetwork: constrained,
+    adaptiveStream: {
+      pixelDensity: 1,
+      pauseVideoInBackground: true,
     },
+    subscriberAllowPause: true,
+    cameraResolution,
+    cameraFrameRate,
+    videoEncoding: constrained
+      ? mobile
+        ? { maxBitrate: 240_000, maxFramerate: 18, priority: 'low' }
+        : { maxBitrate: 320_000, maxFramerate: 20, priority: 'low' }
+      : mobile
+        ? { maxBitrate: 450_000, maxFramerate: 20, priority: 'medium' }
+        : { maxBitrate: 600_000, maxFramerate: 24, priority: 'medium' },
+    videoSimulcastLayerNames:
+      mobile || constrained ? ['h90', 'h180'] : ['h180', 'h360'],
+    screenShareEncoding: constrained
+      ? {
+          maxBitrate: 700_000,
+          maxFramerate: 10,
+          priority: 'low',
+        }
+      : {
+          maxBitrate: 1_100_000,
+          maxFramerate: 15,
+          priority: 'low',
+        },
     degradationPreference: 'maintain-framerate',
     videoCodec: 'vp8',
     simulcast: true,
@@ -369,8 +470,8 @@ export function getAdaptiveMediaPublishProfile(userAgent?: string): AdaptiveMedi
     red: true,
     stopMicTrackOnMute: false,
     audioPriority: 'high',
-    audioCaptureLatencySec: 0.01,
-    audioPlayoutDelaySec: 0.04,
-    videoPlayoutDelaySec: 0.08,
+    voiceIsolation: true,
+    audioPlayoutDelaySec: null,
+    videoPlayoutDelaySec: null,
   };
 }

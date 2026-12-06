@@ -183,6 +183,7 @@ export function usePreJoinMediaPreview() {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          voiceIsolation: true,
           channelCount: 1,
         });
         if (!mountedRef.current || opId !== audioOpCounterRef.current) {

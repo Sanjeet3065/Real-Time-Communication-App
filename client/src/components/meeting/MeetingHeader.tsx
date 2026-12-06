@@ -6,12 +6,15 @@ import {
   Shield,
   Users,
   Link as LinkIcon,
+  Wifi,
+  WifiLow,
   WifiOff,
   Clock,
+  Gauge,
 } from 'lucide-react';
 import { BrandMark } from '@/components/ui/BrandMark';
 import { buildMeetingJoinUrl } from '@/lib/meetingLink';
-import type { MeetingSummary } from '@/types/meeting';
+import type { LiveKitNetworkQuality, MeetingSummary } from '@/types/meeting';
 
 interface MeetingHeaderProps {
   meeting: MeetingSummary;
@@ -20,6 +23,8 @@ interface MeetingHeaderProps {
   canManageWaitingRoom: boolean;
   isReconnecting: boolean;
   liveKitStatus?: string;
+  connectionQuality?: LiveKitNetworkQuality;
+  lowBandwidthMode?: boolean;
   onToggleMobileSidebar: (tab: 'participants' | 'waiting') => void;
 }
 
@@ -30,6 +35,8 @@ export const MeetingHeader: React.FC<MeetingHeaderProps> = ({
   canManageWaitingRoom,
   isReconnecting,
   liveKitStatus,
+  connectionQuality = 'unknown',
+  lowBandwidthMode = false,
   onToggleMobileSidebar,
 }) => {
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
@@ -81,6 +88,43 @@ export const MeetingHeader: React.FC<MeetingHeaderProps> = ({
                 >
                   <WifiOff className="w-3 h-3" aria-hidden="true" />
                   Reconnecting...
+                </span>
+              )}
+              {!isReconnecting && liveKitStatus === 'connected' && connectionQuality !== 'unknown' && (
+                <span
+                  role="status"
+                  data-network-quality={connectionQuality}
+                  title={`Network quality: ${connectionQuality}`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    connectionQuality === 'poor' || connectionQuality === 'lost'
+                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/35'
+                      : 'hidden sm:inline-flex bg-[#2F6F68]/20 text-[#5FA399] border-[#5FA399]/30'
+                  }`}
+                >
+                  {connectionQuality === 'poor' || connectionQuality === 'lost' ? (
+                    <WifiLow className="w-3 h-3" aria-hidden="true" />
+                  ) : (
+                    <Wifi className="w-3 h-3" aria-hidden="true" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {connectionQuality === 'lost'
+                      ? 'Signal Lost'
+                      : connectionQuality === 'poor'
+                        ? 'Weak Signal'
+                        : connectionQuality === 'excellent'
+                          ? 'HD Signal'
+                          : 'Good Signal'}
+                  </span>
+                </span>
+              )}
+              {lowBandwidthMode && (
+                <span
+                  data-data-saver-badge="true"
+                  title="Data Saver active: video quality stepped down to keep audio clear"
+                  className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#2F6F68]/25 text-[#5FA399] border border-[#5FA399]/35"
+                >
+                  <Gauge className="w-3 h-3" aria-hidden="true" />
+                  <span>Data Saver</span>
                 </span>
               )}
             </div>
