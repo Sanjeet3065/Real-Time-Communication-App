@@ -288,6 +288,27 @@ export const ScheduleMeetingModal: React.FC<ScheduleMeetingModalProps> = ({
       closeLabel="Close scheduling modal"
       disableClose={isLoading}
       initialFocusRef={titleInputRef}
+      footer={
+        !successMeeting ? (
+          <div className="flex flex-wrap justify-end gap-2.5">
+            <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={isLoading}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="schedule-meeting-form"
+              variant="primary"
+              size="sm"
+              disabled={isLoading}
+              leftIcon={
+                isLoading ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : undefined
+              }
+            >
+              {isLoading ? 'Scheduling...' : 'Schedule Meeting'}
+            </Button>
+          </div>
+        ) : undefined
+      }
     >
       {successMeeting ? (
         <div className="text-center py-3 space-y-4">
@@ -359,7 +380,7 @@ export const ScheduleMeetingModal: React.FC<ScheduleMeetingModalProps> = ({
           </div>
         </div>
       ) : (
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form id="schedule-meeting-form" onSubmit={handleSubmit} className="space-y-4">
           {errorMessage && (
             <div
               role="alert"
@@ -627,24 +648,6 @@ export const ScheduleMeetingModal: React.FC<ScheduleMeetingModalProps> = ({
               label="Waiting Room"
               description="Approve participants before entry"
             />
-          </div>
-
-          {/* Submit Buttons */}
-          <div className="flex justify-end gap-2.5 pt-2">
-            <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={isLoading}>
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              disabled={isLoading}
-              leftIcon={
-                isLoading ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : undefined
-              }
-            >
-              {isLoading ? 'Scheduling...' : 'Schedule Meeting'}
-            </Button>
           </div>
         </form>
       )}

@@ -166,9 +166,30 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
       closeLabel="Close reschedule dialog"
       disableClose={isLoading}
       initialFocusRef={dateInputRef}
+      footer={
+        meeting ? (
+          <div className="flex flex-wrap justify-end gap-2.5">
+            <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={isLoading}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="reschedule-meeting-form"
+              variant="primary"
+              size="sm"
+              disabled={isLoading}
+              leftIcon={
+                isLoading ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : undefined
+              }
+            >
+              {isLoading ? 'Rescheduling...' : 'Confirm New Time'}
+            </Button>
+          </div>
+        ) : undefined
+      }
     >
       {meeting && (
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form id="reschedule-meeting-form" onSubmit={handleSubmit} className="space-y-4">
           {errorMessage && (
             <div
               role="alert"
@@ -326,23 +347,6 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
                 ))}
               </select>
             </div>
-          </div>
-
-          <div className="flex justify-end gap-2.5 pt-2">
-            <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={isLoading}>
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              disabled={isLoading}
-              leftIcon={
-                isLoading ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : undefined
-              }
-            >
-              {isLoading ? 'Rescheduling...' : 'Confirm New Time'}
-            </Button>
           </div>
         </form>
       )}

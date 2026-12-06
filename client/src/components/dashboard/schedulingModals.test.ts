@@ -205,6 +205,10 @@ describe('Task 4 Scheduling Modals Contracts', () => {
     assert.ok(html.includes('id="schedule-modal-title"'));
     assert.ok(html.includes('[color-scheme:light] dark:[color-scheme:dark]'));
     assert.ok(html.includes('dark:bg-[#141619]'));
+    assert.ok(
+      html.includes('id="schedule-meeting-form"') && html.includes('form="schedule-meeting-form"'),
+      'ScheduleMeetingModal must link pinned ModalShell footer submit button to #schedule-meeting-form'
+    );
   });
 
   it('RescheduleModal uses ModalShell, dark-safe date/time/select inputs, and STUDIO_ALERT_WARNING_CLASS', () => {
@@ -262,6 +266,10 @@ describe('Task 4 Scheduling Modals Contracts', () => {
     assert.ok(html.includes('type="date"'));
     assert.ok(html.includes('type="time"'));
     assert.ok(html.includes('[color-scheme:light] dark:[color-scheme:dark]'));
+    assert.ok(
+      html.includes('id="reschedule-meeting-form"') && html.includes('form="reschedule-meeting-form"'),
+      'RescheduleModal must link pinned ModalShell footer submit button to #reschedule-meeting-form'
+    );
   });
 
   it('CancelMeetingModal wraps in ModalShell variant="danger" with dark-safe textarea and Keep Meeting / Cancel Meeting actions', () => {
